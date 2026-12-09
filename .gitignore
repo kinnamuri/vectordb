@@ -1,0 +1,21 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local vector DB & env
+backend/data/
+data/
+.env
+.env.local
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+.DS_Store
