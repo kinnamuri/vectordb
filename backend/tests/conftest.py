@@ -6,8 +6,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.db import ChromaStore
-from app.deps import get_embedder, get_store, get_workflow_store
+from app.deps import (
+    get_embedder,
+    get_eval_store,
+    get_store,
+    get_telemetry_store,
+    get_workflow_store,
+)
+from app.evals import EvalStore
 from app.main import create_app
+from app.observability import TelemetryStore
 from app.workflows import WorkflowStore
 
 
@@ -51,11 +59,32 @@ def temp_workflow_store(tmp_path: Path) -> WorkflowStore:
 
 
 @pytest.fixture()
-def client(temp_store: ChromaStore, temp_workflow_store: WorkflowStore) -> TestClient:
+def temp_telemetry_store(tmp_path: Path) -> TelemetryStore:
+    store = TelemetryStore(db_path=tmp_path / "observability.sqlite3")
+    yield store
+    store.close()
+
+
+@pytest.fixture()
+def temp_eval_store(tmp_path: Path) -> EvalStore:
+    store = EvalStore(db_path=tmp_path / "observability.sqlite3")
+    yield store
+    store.close()
+
+
+@pytest.fixture()
+def client(
+    temp_store: ChromaStore,
+    temp_workflow_store: WorkflowStore,
+    temp_telemetry_store: TelemetryStore,
+    temp_eval_store: EvalStore,
+) -> TestClient:
     app = create_app()
     fake_embedder = DeterministicFakeEmbedder()
     app.dependency_overrides[get_store] = lambda: temp_store
     app.dependency_overrides[get_embedder] = lambda: fake_embedder
     app.dependency_overrides[get_workflow_store] = lambda: temp_workflow_store
+    app.dependency_overrides[get_telemetry_store] = lambda: temp_telemetry_store
+    app.dependency_overrides[get_eval_store] = lambda: temp_eval_store
     with TestClient(app) as test_client:
         yield test_client

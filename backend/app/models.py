@@ -202,3 +202,16 @@ class HealthResponse(BaseModel):
     embedding_provider: str
     embedding_model: str
     collections_count: int
+
+
+class DeleteResourceResponse(BaseModel):
+    """Response returned after deleting a named resource."""
+
+    deleted: str
+
+
+class DeleteDocumentResponse(BaseModel):
+    """Response returned after deleting a document and its chunks."""
+
+    doc_id: str
+    deleted_chunks: int

@@ -2,7 +2,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.models import ChunkStrategy, MetadataValue
+from app.models import ChunkStrategy, MetadataValue, SearchMatch
 
 TransformOperation = Literal["template", "extract_json_field", "join_matches", "regex_extract"]
 RouteOperator = Literal[
@@ -214,6 +214,14 @@ class WorkflowTemplate(BaseModel):
     definition: WorkflowDefinitionPayload
 
 
+class ProviderCatalogEntry(BaseModel):
+    """Internal catalog metadata describing an LLM provider."""
+
+    label: str
+    env_var: str
+    suggested_models: list[str]
+
+
 class ProviderStatus(BaseModel):
     """LLM provider availability and suggested models."""
 
@@ -222,6 +230,32 @@ class ProviderStatus(BaseModel):
     configured: bool
     env_var: str
     suggested_models: list[str]
+
+
+class RagSearchOutput(BaseModel):
+    """Structured output returned by a RAG search workflow step."""
+
+    collection_name: str
+    query: str
+    match_count: int
+    context_text: str
+    matches: list[SearchMatch] = Field(default_factory=list)
+
+
+class RagIngestOutput(BaseModel):
+    """Structured output returned by a RAG ingest workflow step."""
+
+    doc_id: str
+    collection_name: str
+    title: str
+    chunk_count: int
+
+
+class RouterDecisionRecord(BaseModel):
+    """Structured trace output recorded by a router step."""
+
+    route_label: str
+    target_step_id: str | None = None
 
 
 class StepTrace(BaseModel):
@@ -237,7 +271,10 @@ class StepTrace(BaseModel):
     output: Any = None
     next_step_id: str | None = None
     route_label: str | None = None
+    model: str | None = None
     usage: dict[str, int] | None = None
+    cost_usd: float | None = None
+    span_id: str | None = None
     error: str | None = None
 
 
@@ -259,6 +296,10 @@ class WorkflowRunRecord(BaseModel):
     collection_name: str
     final_output: Any = None
     step_traces: list[StepTrace] = Field(default_factory=list)
+    trace_id: str | None = None
+    total_cost_usd: float = 0.0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
     error: str | None = None
     started_at: str
     completed_at: str | None = None

@@ -14,6 +14,14 @@ interface WorkflowRunPanelProps {
   activeCollection: string;
   runs: WorkflowRunRecord[];
   onRunCompleted: () => Promise<void>;
+  onInspectTrace?: (traceId: string) => void;
+}
+
+function formatUsd(amount?: number | null): string {
+  if (!amount) return "$0.00";
+  if (amount < 0.0001) return `$${amount.toFixed(6)}`;
+  if (amount < 0.01) return `$${amount.toFixed(5)}`;
+  return `$${amount.toFixed(4)}`;
 }
 
 function formatOutput(value: unknown): string {
@@ -34,6 +42,7 @@ export function WorkflowRunPanel({
   activeCollection,
   runs,
   onRunCompleted,
+  onInspectTrace,
 }: WorkflowRunPanelProps) {
   const [inputText, setInputText] = useState("");
   const [collectionOverride, setCollectionOverride] = useState(activeCollection);
@@ -177,9 +186,23 @@ export function WorkflowRunPanel({
                 ? `Execution Trace (${selectedRun.status})`
                 : "Live Execution Trace"}
             </h3>
-            {selectedRun?.duration_ms != null && (
-              <span className="badge mono">{selectedRun.duration_ms} ms total</span>
-            )}
+            <div className="chunk-meta-group">
+              {selectedRun?.total_cost_usd != null && selectedRun.total_cost_usd > 0 && (
+                <span className="badge mono">{formatUsd(selectedRun.total_cost_usd)}</span>
+              )}
+              {selectedRun?.duration_ms != null && (
+                <span className="badge mono">{selectedRun.duration_ms} ms total</span>
+              )}
+              {selectedRun?.trace_id && onInspectTrace && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => onInspectTrace(selectedRun.trace_id!)}
+                >
+                  Inspect Waterfall
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="panel-body">
@@ -201,10 +224,14 @@ export function WorkflowRunPanel({
                     </div>
 
                     <div className="chunk-meta-group">
+                      {trace.model && <span className="badge mono">{trace.model}</span>}
                       {trace.usage && (
                         <span className="badge mono">
                           {trace.usage.input_tokens}→{trace.usage.output_tokens} tok
                         </span>
+                      )}
+                      {trace.cost_usd != null && trace.cost_usd > 0 && (
+                        <span className="badge mono">{formatUsd(trace.cost_usd)}</span>
                       )}
                       <span className="badge mono">{trace.duration_ms} ms</span>
                     </div>
@@ -275,6 +302,7 @@ export function WorkflowRunPanel({
                   <th>Status</th>
                   <th>Input</th>
                   <th>Collection</th>
+                  <th>Cost</th>
                   <th>Duration</th>
                   <th style={{ textAlign: "right" }}>Inspect</th>
                 </tr>
@@ -299,6 +327,9 @@ export function WorkflowRunPanel({
                     </td>
                     <td className="mono" style={{ fontSize: 12.5 }}>
                       {run.collection_name}
+                    </td>
+                    <td className="mono tabular" style={{ fontSize: 12.5 }}>
+                      {run.total_cost_usd ? formatUsd(run.total_cost_usd) : "$0.00"}
                     </td>
                     <td className="mono" style={{ fontSize: 12.5 }}>
                       {run.duration_ms != null ? `${run.duration_ms} ms` : "—"}

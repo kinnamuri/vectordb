@@ -5,13 +5,23 @@ import type {
   CollectionInfo,
   DocumentDetail,
   DocumentSummary,
+  EvalDatasetPayload,
+  EvalDatasetRecord,
+  EvalDatasetSummary,
+  EvalRunRecord,
+  EvalTemplate,
   HealthInfo,
   IngestResponse,
+  LogEntry,
   MetadataValue,
+  ObservabilitySummary,
   ParsePreviewResponse,
   ProviderStatus,
   SearchResponse,
   SourceType,
+  TimeWindow,
+  TraceDetail,
+  TraceSummary,
   WorkflowDefinition,
   WorkflowDefinitionPayload,
   WorkflowRunRecord,
@@ -296,5 +306,119 @@ export const api = {
     if (buffer.trim()) {
       dispatchBlock(buffer);
     }
+  },
+
+  getObservabilitySummary(window: TimeWindow = "24h"): Promise<ObservabilitySummary> {
+    return requestJson<ObservabilitySummary>(
+      `/api/observability/summary?window=${encodeURIComponent(window)}`
+    );
+  },
+
+  listTraces(params?: {
+    limit?: number;
+    category?: string;
+    status?: string;
+    q?: string;
+  }): Promise<TraceSummary[]> {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.category && params.category !== "all") qs.set("category", params.category);
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.q?.trim()) qs.set("q", params.q.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<TraceSummary[]>(`/api/observability/traces${suffix}`);
+  },
+
+  getTraceDetail(traceId: string): Promise<TraceDetail> {
+    return requestJson<TraceDetail>(
+      `/api/observability/traces/${encodeURIComponent(traceId)}`
+    );
+  },
+
+  listLogs(params?: {
+    limit?: number;
+    level?: string;
+    trace_id?: string;
+    q?: string;
+  }): Promise<LogEntry[]> {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.level && params.level !== "ALL") qs.set("level", params.level);
+    if (params?.trace_id?.trim()) qs.set("trace_id", params.trace_id.trim());
+    if (params?.q?.trim()) qs.set("q", params.q.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<LogEntry[]>(`/api/observability/logs${suffix}`);
+  },
+
+  clearObservability(): Promise<{
+    deleted_spans: number;
+    deleted_logs: number;
+    deleted_usage_events: number;
+  }> {
+    return requestJson("/api/observability/data", { method: "DELETE" });
+  },
+
+  getEvalTemplates(): Promise<EvalTemplate[]> {
+    return requestJson<EvalTemplate[]>("/api/evals/templates");
+  },
+
+  listEvalDatasets(): Promise<EvalDatasetSummary[]> {
+    return requestJson<EvalDatasetSummary[]>("/api/evals/datasets");
+  },
+
+  getEvalDataset(datasetId: string): Promise<EvalDatasetRecord> {
+    return requestJson<EvalDatasetRecord>(
+      `/api/evals/datasets/${encodeURIComponent(datasetId)}`
+    );
+  },
+
+  createEvalDataset(payload: EvalDatasetPayload): Promise<EvalDatasetRecord> {
+    return requestJson<EvalDatasetRecord>("/api/evals/datasets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateEvalDataset(datasetId: string, payload: EvalDatasetPayload): Promise<EvalDatasetRecord> {
+    return requestJson<EvalDatasetRecord>(
+      `/api/evals/datasets/${encodeURIComponent(datasetId)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  deleteEvalDataset(datasetId: string): Promise<{ deleted: string }> {
+    return requestJson<{ deleted: string }>(
+      `/api/evals/datasets/${encodeURIComponent(datasetId)}`,
+      { method: "DELETE" }
+    );
+  },
+
+  listEvalRuns(datasetId: string): Promise<EvalRunRecord[]> {
+    return requestJson<EvalRunRecord[]>(
+      `/api/evals/datasets/${encodeURIComponent(datasetId)}/runs`
+    );
+  },
+
+  runEvalDataset(
+    datasetId: string,
+    payload?: {
+      workflow_id?: string | null;
+      collection_name?: string | null;
+      judge_model?: string | null;
+    }
+  ): Promise<EvalRunRecord> {
+    return requestJson<EvalRunRecord>(
+      `/api/evals/datasets/${encodeURIComponent(datasetId)}/run`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload ?? {}),
+      }
+    );
   },
 };

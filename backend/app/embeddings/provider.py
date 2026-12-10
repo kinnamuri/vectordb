@@ -1,6 +1,6 @@
 import threading
 from functools import lru_cache
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from app.config import settings
 
@@ -9,6 +9,7 @@ class EmbeddingConfigError(RuntimeError):
     """Raised when the configured embedding provider cannot be initialized."""
 
 
+@runtime_checkable
 class EmbeddingProvider(Protocol):
     """Protocol implemented by all text embedding backends."""
 

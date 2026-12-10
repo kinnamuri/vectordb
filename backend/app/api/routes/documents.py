@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.db import ChromaStore, CollectionNotFoundError, DocumentNotFoundError
 from app.deps import get_store
-from app.models import DocumentDetail, DocumentSummary
+from app.models import DeleteDocumentResponse, DocumentDetail, DocumentSummary
 
 router = APIRouter(prefix="/collections/{collection_name}/documents", tags=["documents"])
 
@@ -30,14 +30,14 @@ def get_document(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
-@router.delete("/{doc_id}")
+@router.delete("/{doc_id}", response_model=DeleteDocumentResponse)
 def delete_document(
     collection_name: str,
     doc_id: str,
     store: ChromaStore = Depends(get_store),
-) -> dict[str, str | int]:
+) -> DeleteDocumentResponse:
     try:
         deleted_chunks = store.delete_document(collection_name, doc_id)
     except (CollectionNotFoundError, DocumentNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    return {"doc_id": doc_id, "deleted_chunks": deleted_chunks}
+    return DeleteDocumentResponse(doc_id=doc_id, deleted_chunks=deleted_chunks)

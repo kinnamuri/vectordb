@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from pydantic import BaseModel
+from opentelemetry import trace as otel_trace
+from opentelemetry.trace import Status, StatusCode
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent, ModelSettings
+from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.models import Model
 from pydantic_ai.output import StructuredDict
 from pydantic_graph import Graph, GraphBuilder, StepContext
@@ -17,10 +20,24 @@ from app.chunking import chunk_text
 from app.db import ChromaStore
 from app.embeddings import EmbeddingProvider
 from app.models import IngestChunkInput
+from app.observability import (
+    ObservabilityRuntime,
+    SpanCategory,
+    TelemetryStore,
+    UsageEventInput,
+    estimate_approx_tokens,
+    estimate_embedding_cost,
+    estimate_llm_cost,
+    get_current_trace_context,
+    parse_model_identifier,
+)
 from app.workflows.schemas import (
     AgentStep,
+    RagIngestOutput,
     RagIngestStep,
+    RagSearchOutput,
     RagSearchStep,
+    RouterDecisionRecord,
     RouterStep,
     StepTrace,
     TransformStep,
@@ -39,37 +56,42 @@ from app.workflows.templating import (
 ModelResolver = Callable[[str], Model | str]
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
+logger = logging.getLogger("app.workflows")
+_tracer = otel_trace.get_tracer("vectorvault.workflows")
+
 
 class WorkflowExecutionError(RuntimeError):
     """Raised when a workflow fails during graph execution."""
 
 
-@dataclass
-class WorkflowRunState:
-    """Mutable state carried across pydantic-graph step transitions."""
+class WorkflowRunState(BaseModel):
+    """Mutable Pydantic state carried across pydantic-graph step transitions."""
 
     input_text: str
     collection_name: str
-    step_outputs: dict[str, Any] = field(default_factory=dict)
+    run_id: str = ""
+    step_outputs: dict[str, Any] = Field(default_factory=dict)
     last_output: Any = None
-    traces: list[StepTrace] = field(default_factory=list)
+    traces: list[StepTrace] = Field(default_factory=list)
     steps_executed: int = 0
 
 
-@dataclass
-class WorkflowDeps:
+class WorkflowDeps(BaseModel):
     """Runtime dependencies injected into pydantic-graph StepContext."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     definition: WorkflowDefinition
     store: ChromaStore
     embedder: EmbeddingProvider
     model_resolver: ModelResolver
     emit_event: EventCallback | None = None
+    telemetry_store: TelemetryStore | None = None
+    observability: ObservabilityRuntime | None = None
 
 
-@dataclass
-class _RouteSignal:
-    target_step_id: str | None
+class _RouteSignal(BaseModel):
+    target_step_id: str | None = None
     route_label: str
 
 
@@ -112,6 +134,58 @@ def _extract_usage(usage_obj: Any) -> dict[str, int] | None:
     }
 
 
+def _agent_capabilities(deps: WorkflowDeps) -> list[Any] | None:
+    if deps.observability is None:
+        return None
+    return [Instrumentation(deps.observability.instrumentation_settings)]
+
+
+def _record_step_usage(
+    deps: WorkflowDeps,
+    state: WorkflowRunState,
+    *,
+    step_id: str,
+    operation: str,
+    category: SpanCategory,
+    provider: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cost_usd: float,
+    latency_ms: float,
+    collection_name: str | None = None,
+    is_billed: bool = True,
+    status: str = "ok",
+    error: str | None = None,
+) -> None:
+    if deps.telemetry_store is None:
+        return
+    trace_id, span_id = get_current_trace_context()
+    deps.telemetry_store.record_usage(
+        UsageEventInput(
+            trace_id=trace_id,
+            span_id=span_id,
+            operation=operation,
+            category=category,
+            provider=provider,
+            model=model,
+            collection_name=collection_name,
+            workflow_id=deps.definition.id,
+            workflow_name=deps.definition.name,
+            run_id=state.run_id or None,
+            step_id=step_id,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+            cost_usd=cost_usd,
+            latency_ms=latency_ms,
+            status="error" if status == "error" else "ok",
+            error=error,
+        ),
+        is_billed=is_billed,
+    )
+
+
 async def _emit(deps: WorkflowDeps, event_type: str, payload: dict[str, Any]) -> None:
     if deps.emit_event is not None:
         await deps.emit_event({"event": event_type, **payload})
@@ -141,9 +215,11 @@ async def _run_agent_step(
 
     agent: Agent[None, Any] = Agent(
         model=model,
+        name=step.name,
         system_prompt=step.system_prompt,
         output_type=output_type,
         model_settings=model_settings,
+        capabilities=_agent_capabilities(deps),
     )
 
     if step.enable_rag_tool:
@@ -153,13 +229,45 @@ async def _run_agent_step(
         def search_collection(query: str, top_k: int = 5) -> list[dict[str, Any]]:
             """Search the VectorVault ChromaDB collection for relevant document chunks."""
             bounded_k = max(1, min(20, int(top_k)))
-            query_vec = deps.embedder.embed_query(query)
-            matches = deps.store.query(
-                collection_name=target_collection,
-                query_embedding=query_vec,
-                embedding_model=deps.embedder.model_id,
-                top_k=bounded_k,
+            approx_tok = estimate_approx_tokens([query])
+            emb_cost = estimate_embedding_cost(
+                deps.embedder.provider_name, deps.embedder.model_id, approx_tok
             )
+            with _tracer.start_as_current_span(
+                "embeddings.embed_query",
+                attributes={
+                    "embedding.provider": deps.embedder.provider_name,
+                    "embedding.model": deps.embedder.model_id,
+                },
+            ):
+                emb_t0 = time.perf_counter()
+                query_vec = deps.embedder.embed_query(query)
+                emb_ms = round((time.perf_counter() - emb_t0) * 1000.0, 2)
+                _record_step_usage(
+                    deps,
+                    state,
+                    step_id=step.id,
+                    operation="embedding",
+                    category="embedding",
+                    provider=deps.embedder.provider_name,
+                    model=deps.embedder.model_id,
+                    input_tokens=approx_tok,
+                    output_tokens=0,
+                    cost_usd=emb_cost.total_cost_usd,
+                    latency_ms=emb_ms,
+                    collection_name=target_collection,
+                )
+
+            with _tracer.start_as_current_span(
+                "chroma.query",
+                attributes={"chroma.collection": target_collection, "chroma.top_k": bounded_k},
+            ):
+                matches = deps.store.query(
+                    collection_name=target_collection,
+                    query_embedding=query_vec,
+                    embedding_model=deps.embedder.model_id,
+                    top_k=bounded_k,
+                )
             return [m.model_dump() for m in matches]
 
     if deps.emit_event is not None and step.output_schema is None:
@@ -189,22 +297,58 @@ async def _run_rag_search_step(
         last_output=state.last_output,
     )
     target_collection = step.collection_name or state.collection_name
-    query_vec = deps.embedder.embed_query(query)
-    matches = deps.store.query(
-        collection_name=target_collection,
-        query_embedding=query_vec,
-        embedding_model=deps.embedder.model_id,
-        top_k=step.top_k,
-        doc_id_filter=step.doc_id_filter,
+    approx_tok = estimate_approx_tokens([query])
+    emb_cost = estimate_embedding_cost(
+        deps.embedder.provider_name, deps.embedder.model_id, approx_tok
     )
-    output = {
-        "collection_name": target_collection,
-        "query": query,
-        "match_count": len(matches),
-        "context_text": _format_rag_context(matches),
-        "matches": [m.model_dump() for m in matches],
-    }
-    return output, _preview_text(query)
+
+    with _tracer.start_as_current_span(
+        "embeddings.embed_query",
+        attributes={
+            "embedding.provider": deps.embedder.provider_name,
+            "embedding.model": deps.embedder.model_id,
+            "embedding.approx_tokens": approx_tok,
+        },
+    ):
+        emb_t0 = time.perf_counter()
+        query_vec = deps.embedder.embed_query(query)
+        emb_ms = round((time.perf_counter() - emb_t0) * 1000.0, 2)
+        _record_step_usage(
+            deps,
+            state,
+            step_id=step.id,
+            operation="embedding",
+            category="embedding",
+            provider=deps.embedder.provider_name,
+            model=deps.embedder.model_id,
+            input_tokens=approx_tok,
+            output_tokens=0,
+            cost_usd=emb_cost.total_cost_usd,
+            latency_ms=emb_ms,
+            collection_name=target_collection,
+        )
+
+    with _tracer.start_as_current_span(
+        "chroma.query",
+        attributes={"chroma.collection": target_collection, "chroma.top_k": step.top_k},
+    ) as q_span:
+        matches = deps.store.query(
+            collection_name=target_collection,
+            query_embedding=query_vec,
+            embedding_model=deps.embedder.model_id,
+            top_k=step.top_k,
+            doc_id_filter=step.doc_id_filter,
+        )
+        q_span.set_attribute("chroma.match_count", len(matches))
+
+    output = RagSearchOutput(
+        collection_name=target_collection,
+        query=query,
+        match_count=len(matches),
+        context_text=_format_rag_context(matches),
+        matches=matches,
+    )
+    return output.model_dump(), _preview_text(query)
 
 
 async def _run_rag_ingest_step(
@@ -239,23 +383,59 @@ async def _run_rag_ingest_step(
     )
     chunks = [IngestChunkInput(text=c.text, metadata=c.metadata) for c in previews]
     target_collection = step.collection_name or state.collection_name
-    embeddings = deps.embedder.embed_documents([c.text for c in chunks])
-    doc_id = deps.store.upsert_document(
+    texts = [c.text for c in chunks]
+    approx_tok = estimate_approx_tokens(texts)
+    emb_cost = estimate_embedding_cost(
+        deps.embedder.provider_name, deps.embedder.model_id, approx_tok
+    )
+
+    with _tracer.start_as_current_span(
+        "embeddings.embed_documents",
+        attributes={
+            "embedding.provider": deps.embedder.provider_name,
+            "embedding.model": deps.embedder.model_id,
+            "embedding.chunk_count": len(texts),
+        },
+    ):
+        emb_t0 = time.perf_counter()
+        embeddings = deps.embedder.embed_documents(texts)
+        emb_ms = round((time.perf_counter() - emb_t0) * 1000.0, 2)
+        _record_step_usage(
+            deps,
+            state,
+            step_id=step.id,
+            operation="embedding",
+            category="embedding",
+            provider=deps.embedder.provider_name,
+            model=deps.embedder.model_id,
+            input_tokens=approx_tok,
+            output_tokens=0,
+            cost_usd=emb_cost.total_cost_usd,
+            latency_ms=emb_ms,
+            collection_name=target_collection,
+        )
+
+    with _tracer.start_as_current_span(
+        "chroma.upsert_document",
+        attributes={"chroma.collection": target_collection, "chroma.chunk_count": len(chunks)},
+    ):
+        doc_id = deps.store.upsert_document(
+            collection_name=target_collection,
+            title=title,
+            source_type="text",
+            chunks=chunks,
+            embeddings=embeddings,
+            embedding_model=deps.embedder.model_id,
+            extra_metadata=step.extra_metadata,
+        )
+
+    output = RagIngestOutput(
+        doc_id=doc_id,
         collection_name=target_collection,
         title=title,
-        source_type="text",
-        chunks=chunks,
-        embeddings=embeddings,
-        embedding_model=deps.embedder.model_id,
-        extra_metadata=step.extra_metadata,
+        chunk_count=len(chunks),
     )
-    output = {
-        "doc_id": doc_id,
-        "collection_name": target_collection,
-        "title": title,
-        "chunk_count": len(chunks),
-    }
-    return output, _preview_text(title)
+    return output.model_dump(), _preview_text(title)
 
 
 async def _run_transform_step(
@@ -351,7 +531,6 @@ async def _run_router_step(
             "default fallback",
         )
 
-    # llm_classifier mode using PydanticAI structured classification
     prompt = render_template(
         step.prompt_template,
         input_text=state.input_text,
@@ -365,12 +544,14 @@ async def _run_router_step(
     model = deps.model_resolver(step.model)
     classifier_agent: Agent[None, _ClassifierDecision] = Agent(
         model=model,
+        name=step.name,
         output_type=_ClassifierDecision,
         system_prompt=(
             "You are a workflow router. Choose the single best route_label from the allowed "
             "options below and return it in route_label.\n\nAllowed routes:\n"
             f"{route_descriptions}"
         ),
+        capabilities=_agent_capabilities(deps),
     )
     result = await classifier_agent.run(prompt)
     chosen_label = result.output.route_label.strip()
@@ -444,6 +625,14 @@ def _build_pydantic_graph(
     return builder.build(validate_graph_structure=False)
 
 
+def _step_model_id(step: WorkflowStep) -> str | None:
+    if isinstance(step, AgentStep):
+        return step.model
+    if isinstance(step, RouterStep) and step.mode == "llm_classifier":
+        return step.model
+    return None
+
+
 def _make_graph_step(
     builder: GraphBuilder[WorkflowRunState, WorkflowDeps, str, Any],
     step: WorkflowStep,
@@ -476,86 +665,132 @@ def _make_graph_step(
         route_label: str | None = None
         next_step_id: str | None = None
         input_preview = ""
+        step_model = _step_model_id(step)
+        cost_usd: float | None = None
 
-        try:
-            if isinstance(step, AgentStep):
-                output, usage, input_preview = await _run_agent_step(step, state, deps)
-                next_step_id = step.next_step_id
-                state.step_outputs[step.id] = output
-                state.last_output = output
-                trace_output = output
-                return_value: Any = output
-            elif isinstance(step, RagSearchStep):
-                output, input_preview = await _run_rag_search_step(step, state, deps)
-                next_step_id = step.next_step_id
-                state.step_outputs[step.id] = output
-                state.last_output = output
-                trace_output = output
-                return_value = output
-            elif isinstance(step, RagIngestStep):
-                output, input_preview = await _run_rag_ingest_step(step, state, deps)
-                next_step_id = step.next_step_id
-                state.step_outputs[step.id] = output
-                state.last_output = output
-                trace_output = output
-                return_value = output
-            elif isinstance(step, TransformStep):
-                output, input_preview = await _run_transform_step(step, state)
-                next_step_id = step.next_step_id
-                state.step_outputs[step.id] = output
-                state.last_output = output
-                trace_output = output
-                return_value = output
-            elif isinstance(step, RouterStep):
-                signal, usage, input_preview = await _run_router_step(step, state, deps)
-                route_label = signal.route_label
-                next_step_id = signal.target_step_id
-                router_record = {
-                    "route_label": signal.route_label,
-                    "target_step_id": signal.target_step_id,
-                }
-                state.step_outputs[step.id] = router_record
-                trace_output = router_record
-                return_value = signal
-            else:
-                raise WorkflowExecutionError(f"Unknown step type '{step.type}'.")
+        with _tracer.start_as_current_span(
+            f"workflow.step.{step.type}",
+            attributes={
+                "workflow.id": deps.definition.id,
+                "workflow.run_id": state.run_id,
+                "workflow.step_id": step.id,
+                "workflow.step_name": step.name,
+                "workflow.step_type": step.type,
+            },
+        ) as span:
+            _, step_span_id = get_current_trace_context()
+            try:
+                if isinstance(step, AgentStep):
+                    output, usage, input_preview = await _run_agent_step(step, state, deps)
+                    next_step_id = step.next_step_id
+                    state.step_outputs[step.id] = output
+                    state.last_output = output
+                    trace_output = output
+                    return_value: Any = output
+                elif isinstance(step, RagSearchStep):
+                    output, input_preview = await _run_rag_search_step(step, state, deps)
+                    next_step_id = step.next_step_id
+                    state.step_outputs[step.id] = output
+                    state.last_output = output
+                    trace_output = output
+                    return_value = output
+                elif isinstance(step, RagIngestStep):
+                    output, input_preview = await _run_rag_ingest_step(step, state, deps)
+                    next_step_id = step.next_step_id
+                    state.step_outputs[step.id] = output
+                    state.last_output = output
+                    trace_output = output
+                    return_value = output
+                elif isinstance(step, TransformStep):
+                    output, input_preview = await _run_transform_step(step, state)
+                    next_step_id = step.next_step_id
+                    state.step_outputs[step.id] = output
+                    state.last_output = output
+                    trace_output = output
+                    return_value = output
+                elif isinstance(step, RouterStep):
+                    signal, usage, input_preview = await _run_router_step(step, state, deps)
+                    route_label = signal.route_label
+                    next_step_id = signal.target_step_id
+                    router_record = RouterDecisionRecord(
+                        route_label=signal.route_label,
+                        target_step_id=signal.target_step_id,
+                    ).model_dump()
+                    state.step_outputs[step.id] = router_record
+                    trace_output = router_record
+                    return_value = signal
+                else:
+                    raise WorkflowExecutionError(f"Unknown step type '{step.type}'.")
 
-            duration_ms = int((time.perf_counter() - started_perf) * 1000)
-            trace = StepTrace(
-                step_id=step.id,
-                step_name=step.name,
-                step_type=step.type,
-                status="completed",
-                started_at=step_started_iso,
-                duration_ms=duration_ms,
-                input_preview=input_preview,
-                output=trace_output,
-                next_step_id=next_step_id,
-                route_label=route_label,
-                usage=usage,
-            )
-            state.traces.append(trace)
-            await _emit(deps, "step_completed", {"trace": trace.model_dump()})
-            return return_value
-        except Exception as exc:
-            duration_ms = int((time.perf_counter() - started_perf) * 1000)
-            trace = StepTrace(
-                step_id=step.id,
-                step_name=step.name,
-                step_type=step.type,
-                status="failed",
-                started_at=step_started_iso,
-                duration_ms=duration_ms,
-                input_preview=input_preview,
-                output=None,
-                next_step_id=None,
-                route_label=route_label,
-                usage=usage,
-                error=str(exc),
-            )
-            state.traces.append(trace)
-            await _emit(deps, "step_completed", {"trace": trace.model_dump()})
-            raise
+                duration_ms = int((time.perf_counter() - started_perf) * 1000)
+                if step_model and usage:
+                    est = estimate_llm_cost(
+                        step_model,
+                        usage.get("input_tokens", 0),
+                        usage.get("output_tokens", 0),
+                    )
+                    cost_usd = round(est.total_cost_usd, 8)
+                    provider, model_name = parse_model_identifier(step_model)
+                    op_name = "llm_agent" if isinstance(step, AgentStep) else "llm_classifier"
+                    _record_step_usage(
+                        deps,
+                        state,
+                        step_id=step.id,
+                        operation=op_name,
+                        category="llm",
+                        provider=provider or est.provider,
+                        model=model_name or step_model,
+                        input_tokens=usage.get("input_tokens", 0),
+                        output_tokens=usage.get("output_tokens", 0),
+                        cost_usd=cost_usd,
+                        latency_ms=float(duration_ms),
+                    )
+                    span.set_attribute("llm.cost_usd", cost_usd)
+                    span.set_attribute("llm.model", step_model)
+
+                trace = StepTrace(
+                    step_id=step.id,
+                    step_name=step.name,
+                    step_type=step.type,
+                    status="completed",
+                    started_at=step_started_iso,
+                    duration_ms=duration_ms,
+                    input_preview=input_preview,
+                    output=trace_output,
+                    next_step_id=next_step_id,
+                    route_label=route_label,
+                    model=step_model,
+                    usage=usage,
+                    cost_usd=cost_usd,
+                    span_id=step_span_id,
+                )
+                state.traces.append(trace)
+                await _emit(deps, "step_completed", {"trace": trace.model_dump()})
+                return return_value
+            except Exception as exc:
+                duration_ms = int((time.perf_counter() - started_perf) * 1000)
+                span.record_exception(exc)
+                span.set_status(Status(StatusCode.ERROR, str(exc)))
+                trace = StepTrace(
+                    step_id=step.id,
+                    step_name=step.name,
+                    step_type=step.type,
+                    status="failed",
+                    started_at=step_started_iso,
+                    duration_ms=duration_ms,
+                    input_preview=input_preview,
+                    output=None,
+                    next_step_id=None,
+                    route_label=route_label,
+                    model=step_model,
+                    usage=usage,
+                    cost_usd=cost_usd,
+                    span_id=step_span_id,
+                    error=str(exc),
+                )
+                state.traces.append(trace)
+                await _emit(deps, "step_completed", {"trace": trace.model_dump()})
+                raise
 
     return _execute_step
 
@@ -570,69 +805,162 @@ async def execute_workflow(
     embedder: EmbeddingProvider,
     model_resolver: ModelResolver,
     emit_event: EventCallback | None = None,
+    telemetry_store: TelemetryStore | None = None,
+    observability: ObservabilityRuntime | None = None,
 ) -> WorkflowRunRecord:
     """Execute a WorkflowDefinition via pydantic-graph and persist its run record."""
-    run_record = workflow_store.create_run(
-        workflow_id=definition.id,
-        workflow_name=definition.name,
-        input_text=input_text,
-        collection_name=collection_name,
-    )
-    started_perf = time.perf_counter()
-    state = WorkflowRunState(input_text=input_text, collection_name=collection_name)
-    deps = WorkflowDeps(
-        definition=definition,
-        store=chroma_store,
-        embedder=embedder,
-        model_resolver=model_resolver,
-        emit_event=emit_event,
-    )
-
-    await _emit(
-        deps,
-        "run_started",
-        {
-            "run_id": run_record.id,
-            "workflow_id": definition.id,
-            "started_at": run_record.started_at,
+    with _tracer.start_as_current_span(
+        f"workflow.run:{definition.name}",
+        attributes={
+            "workflow.id": definition.id,
+            "workflow.name": definition.name,
+            "workflow.collection": collection_name,
         },
-    )
-
-    try:
-        graph = _build_pydantic_graph(definition)
-        async with graph.iter(state=state, deps=deps, inputs=input_text) as graph_run:
-            async for _event in graph_run:
-                pass
-
-        duration_ms = int((time.perf_counter() - started_perf) * 1000)
-        final_output = state.last_output
-        completed = workflow_store.finalize_run(
-            run_id=run_record.id,
-            status="completed",
-            final_output=final_output,
-            step_traces=state.traces,
-            error=None,
-            duration_ms=duration_ms,
+    ) as run_span:
+        trace_id, span_id = get_current_trace_context()
+        run_record = workflow_store.create_run(
+            workflow_id=definition.id,
+            workflow_name=definition.name,
+            input_text=input_text,
+            collection_name=collection_name,
+            trace_id=trace_id,
         )
-        await _emit(deps, "run_completed", {"run": completed.model_dump()})
-        return completed
-    except Exception as exc:
-        duration_ms = int((time.perf_counter() - started_perf) * 1000)
-        failed = workflow_store.finalize_run(
+        run_span.set_attribute("workflow.run_id", run_record.id)
+        started_perf = time.perf_counter()
+        state = WorkflowRunState(
+            input_text=input_text,
+            collection_name=collection_name,
             run_id=run_record.id,
-            status="failed",
-            final_output=state.last_output,
-            step_traces=state.traces,
-            error=str(exc),
-            duration_ms=duration_ms,
         )
+        deps = WorkflowDeps(
+            definition=definition,
+            store=chroma_store,
+            embedder=embedder,
+            model_resolver=model_resolver,
+            emit_event=emit_event,
+            telemetry_store=telemetry_store,
+            observability=observability,
+        )
+
         await _emit(
             deps,
-            "run_failed",
+            "run_started",
             {
                 "run_id": run_record.id,
-                "error": str(exc),
-                "run": failed.model_dump(),
+                "workflow_id": definition.id,
+                "started_at": run_record.started_at,
+                "trace_id": trace_id,
             },
         )
-        return failed
+
+        try:
+            graph = _build_pydantic_graph(definition)
+            async with graph.iter(state=state, deps=deps, inputs=input_text) as graph_run:
+                async for _event in graph_run:
+                    pass
+
+            duration_ms = int((time.perf_counter() - started_perf) * 1000)
+            final_output = state.last_output
+            completed = workflow_store.finalize_run(
+                run_id=run_record.id,
+                status="completed",
+                final_output=final_output,
+                step_traces=state.traces,
+                error=None,
+                duration_ms=duration_ms,
+                trace_id=trace_id,
+            )
+            run_span.set_attribute("workflow.total_cost_usd", completed.total_cost_usd)
+            run_span.set_attribute("workflow.total_input_tokens", completed.total_input_tokens)
+            run_span.set_attribute("workflow.total_output_tokens", completed.total_output_tokens)
+            if telemetry_store is not None:
+                telemetry_store.record_usage(
+                    UsageEventInput(
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        operation="workflow_run",
+                        category="workflow",
+                        collection_name=collection_name,
+                        workflow_id=definition.id,
+                        workflow_name=definition.name,
+                        run_id=completed.id,
+                        input_tokens=completed.total_input_tokens,
+                        output_tokens=completed.total_output_tokens,
+                        total_tokens=completed.total_input_tokens + completed.total_output_tokens,
+                        cost_usd=completed.total_cost_usd,
+                        latency_ms=float(duration_ms),
+                        status="ok",
+                    ),
+                    is_billed=False,
+                )
+            logger.info(
+                "Workflow '%s' run %s completed in %d ms ($%.6f)",
+                definition.name,
+                completed.id,
+                duration_ms,
+                completed.total_cost_usd,
+                extra={
+                    "workflow_id": definition.id,
+                    "run_id": completed.id,
+                    "duration_ms": duration_ms,
+                    "cost_usd": completed.total_cost_usd,
+                },
+            )
+            await _emit(deps, "run_completed", {"run": completed.model_dump()})
+            return completed
+        except Exception as exc:
+            duration_ms = int((time.perf_counter() - started_perf) * 1000)
+            run_span.record_exception(exc)
+            run_span.set_status(Status(StatusCode.ERROR, str(exc)))
+            failed = workflow_store.finalize_run(
+                run_id=run_record.id,
+                status="failed",
+                final_output=state.last_output,
+                step_traces=state.traces,
+                error=str(exc),
+                duration_ms=duration_ms,
+                trace_id=trace_id,
+            )
+            if telemetry_store is not None:
+                telemetry_store.record_usage(
+                    UsageEventInput(
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        operation="workflow_run",
+                        category="workflow",
+                        collection_name=collection_name,
+                        workflow_id=definition.id,
+                        workflow_name=definition.name,
+                        run_id=failed.id,
+                        input_tokens=failed.total_input_tokens,
+                        output_tokens=failed.total_output_tokens,
+                        total_tokens=failed.total_input_tokens + failed.total_output_tokens,
+                        cost_usd=failed.total_cost_usd,
+                        latency_ms=float(duration_ms),
+                        status="error",
+                        error=str(exc),
+                    ),
+                    is_billed=False,
+                )
+            logger.error(
+                "Workflow '%s' run %s failed after %d ms: %s",
+                definition.name,
+                failed.id,
+                duration_ms,
+                str(exc),
+                extra={
+                    "workflow_id": definition.id,
+                    "run_id": failed.id,
+                    "duration_ms": duration_ms,
+                },
+            )
+            await _emit(
+                deps,
+                "run_failed",
+                {
+                    "run_id": run_record.id,
+                    "error": str(exc),
+                    "run": failed.model_dump(),
+                },
+            )
+            return failed

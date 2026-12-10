@@ -7,41 +7,41 @@ from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from app.config import settings
-from app.workflows.schemas import ProviderStatus
+from app.workflows.schemas import ProviderCatalogEntry, ProviderStatus
 
 
 class WorkflowConfigError(RuntimeError):
     """Raised when an LLM provider or model cannot be initialized."""
 
 
-_PROVIDER_CATALOG: dict[str, dict[str, object]] = {
-    "openai": {
-        "label": "OpenAI",
-        "env_var": "OPENAI_API_KEY",
-        "suggested_models": [
+_PROVIDER_CATALOG: dict[str, ProviderCatalogEntry] = {
+    "openai": ProviderCatalogEntry(
+        label="OpenAI",
+        env_var="OPENAI_API_KEY",
+        suggested_models=[
             "openai:gpt-4o-mini",
             "openai:gpt-4o",
             "openai:gpt-4.1-mini",
         ],
-    },
-    "anthropic": {
-        "label": "Anthropic Claude",
-        "env_var": "ANTHROPIC_API_KEY",
-        "suggested_models": [
+    ),
+    "anthropic": ProviderCatalogEntry(
+        label="Anthropic Claude",
+        env_var="ANTHROPIC_API_KEY",
+        suggested_models=[
             "anthropic:claude-3-5-haiku-latest",
             "anthropic:claude-3-5-sonnet-latest",
             "anthropic:claude-sonnet-4-0",
         ],
-    },
-    "google": {
-        "label": "Google Gemini",
-        "env_var": "GEMINI_API_KEY / GOOGLE_API_KEY",
-        "suggested_models": [
+    ),
+    "google": ProviderCatalogEntry(
+        label="Google Gemini",
+        env_var="GEMINI_API_KEY / GOOGLE_API_KEY",
+        suggested_models=[
             "google:gemini-2.5-flash",
             "google:gemini-2.5-pro",
             "google:gemini-2.0-flash",
         ],
-    },
+    ),
 }
 
 
@@ -62,10 +62,10 @@ def get_provider_statuses() -> list[ProviderStatus]:
         statuses.append(
             ProviderStatus(
                 provider=provider_id,  # type: ignore[arg-type]
-                label=str(meta["label"]),
+                label=meta.label,
                 configured=key_map[provider_id],
-                env_var=str(meta["env_var"]),
-                suggested_models=list(meta["suggested_models"]),  # type: ignore[arg-type]
+                env_var=meta.env_var,
+                suggested_models=list(meta.suggested_models),
             )
         )
     return statuses

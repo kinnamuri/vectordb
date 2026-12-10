@@ -3,6 +3,7 @@ import { api } from "./api/client";
 import { DocumentsView } from "./components/DocumentsView";
 import { HeaderBar, type ActiveTab } from "./components/HeaderBar";
 import { IngestView } from "./components/IngestView";
+import { MonitorView } from "./components/MonitorView";
 import { SearchView } from "./components/SearchView";
 import { WorkflowsView } from "./components/WorkflowsView";
 import type { CollectionInfo, DocumentSummary, HealthInfo } from "./types";
@@ -19,6 +20,7 @@ export function App() {
 
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [docsLoading, setDocsLoading] = useState(false);
+  const [inspectTraceId, setInspectTraceId] = useState<string | null>(null);
 
   const refreshWorkspace = useCallback(async (targetCollection?: string) => {
     try {
@@ -133,6 +135,19 @@ export function App() {
             activeCollection={activeCollection}
             collections={collections}
             onWorkspaceChanged={() => refreshWorkspace(activeCollection)}
+            onInspectTrace={(traceId) => {
+              setInspectTraceId(traceId);
+              setActiveTab("monitor");
+            }}
+          />
+        )}
+
+        {activeTab === "monitor" && (
+          <MonitorView
+            collections={collections}
+            activeCollection={activeCollection}
+            initialTraceId={inspectTraceId}
+            onClearInitialTraceId={() => setInspectTraceId(null)}
           />
         )}
       </main>

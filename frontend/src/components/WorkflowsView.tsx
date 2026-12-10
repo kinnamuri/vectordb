@@ -32,6 +32,7 @@ interface WorkflowsViewProps {
   activeCollection: string;
   collections: CollectionInfo[];
   onWorkspaceChanged: () => Promise<void>;
+  onInspectTrace?: (traceId: string) => void;
 }
 
 type SubView = "builder" | "run";
@@ -132,6 +133,7 @@ export function WorkflowsView({
   activeCollection,
   collections,
   onWorkspaceChanged,
+  onInspectTrace,
 }: WorkflowsViewProps) {
   const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
@@ -706,6 +708,7 @@ export function WorkflowsView({
                   collections={collections}
                   activeCollection={activeCollection}
                   runs={runs}
+                  onInspectTrace={onInspectTrace}
                   onRunCompleted={async () => {
                     const [updatedRuns] = await Promise.all([
                       api.listWorkflowRuns(activeWorkflow.id),

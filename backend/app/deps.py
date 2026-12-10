@@ -1,11 +1,14 @@
 from collections.abc import Callable
 from functools import lru_cache
 
+from fastapi import Depends
 from pydantic_ai.models import Model
 
 from app.config import settings
 from app.db import ChromaStore
 from app.embeddings import EmbeddingProvider, get_embedding_provider
+from app.evals import EvalStore
+from app.observability import ObservabilityRuntime, TelemetryStore
 from app.workflows import WorkflowStore, resolve_model
 
 
@@ -29,6 +32,28 @@ def get_embedder() -> EmbeddingProvider:
 def get_workflow_store() -> WorkflowStore:
     """Return the singleton SQLite WorkflowStore instance."""
     return WorkflowStore(db_path=settings.resolved_workflows_db_path)
+
+
+@lru_cache(maxsize=1)
+def get_telemetry_store() -> TelemetryStore:
+    """Return the singleton SQLite TelemetryStore instance."""
+    return TelemetryStore(
+        db_path=settings.resolved_observability_db_path,
+        retention_limit=settings.observability_retention_limit,
+    )
+
+
+@lru_cache(maxsize=1)
+def get_eval_store() -> EvalStore:
+    """Return the singleton SQLite EvalStore instance."""
+    return EvalStore(db_path=settings.resolved_observability_db_path)
+
+
+def get_observability(
+    telemetry_store: TelemetryStore = Depends(get_telemetry_store),
+) -> ObservabilityRuntime:
+    """Return an ObservabilityRuntime bound to the active TelemetryStore."""
+    return ObservabilityRuntime(store=telemetry_store)
 
 
 def get_model_resolver() -> Callable[[str], Model | str]:

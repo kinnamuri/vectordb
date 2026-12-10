@@ -1,11 +1,13 @@
+import logging
 import time
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from opentelemetry import trace
 
 from app.chunking import ChunkingError, chunk_text
 from app.config import settings
 from app.db import ChromaStore, CollectionNotFoundError, EmbeddingModelMismatchError
-from app.deps import get_embedder, get_store
+from app.deps import get_embedder, get_store, get_telemetry_store
 from app.embeddings import EmbeddingConfigError, EmbeddingProvider
 from app.models import (
     BatchFilePreviewItem,
@@ -20,9 +22,18 @@ from app.models import (
     ParsePreviewResponse,
     SourceType,
 )
+from app.observability import (
+    TelemetryStore,
+    UsageEventInput,
+    estimate_approx_tokens,
+    estimate_embedding_cost,
+    get_current_trace_context,
+)
 from app.parsers import DocumentParseError, UnsupportedFileTypeError, parse_raw_text, parse_upload
 
 router = APIRouter(tags=["ingest"])
+logger = logging.getLogger("app.ingest")
+_tracer = trace.get_tracer("vectorvault.ingest")
 
 
 async def _parse_and_chunk_upload(
@@ -65,20 +76,81 @@ def _ingest_single_document(
     extra_metadata: dict[str, MetadataValue],
     store: ChromaStore,
     embedder: EmbeddingProvider,
+    telemetry_store: TelemetryStore | None = None,
 ) -> IngestResponse:
     started = time.perf_counter()
     texts = [chunk.text for chunk in chunks]
-    embeddings = embedder.embed_documents(texts)
-    doc_id = store.upsert_document(
-        collection_name=collection_name,
-        title=title,
-        source_type=source_type,
-        chunks=chunks,
-        embeddings=embeddings,
-        embedding_model=embedder.model_id,
-        extra_metadata=extra_metadata,
-    )
+    approx_tokens = estimate_approx_tokens(texts)
+    cost = estimate_embedding_cost(embedder.provider_name, embedder.model_id, approx_tokens)
+
+    with _tracer.start_as_current_span(
+        "embeddings.embed_documents",
+        attributes={
+            "embedding.provider": embedder.provider_name,
+            "embedding.model": embedder.model_id,
+            "embedding.chunk_count": len(texts),
+            "embedding.approx_tokens": approx_tokens,
+            "embedding.cost_usd": cost.total_cost_usd,
+        },
+    ):
+        emb_start = time.perf_counter()
+        embeddings = embedder.embed_documents(texts)
+        emb_ms = round((time.perf_counter() - emb_start) * 1000.0, 2)
+        if telemetry_store is not None:
+            trace_id, span_id = get_current_trace_context()
+            telemetry_store.record_usage(
+                UsageEventInput(
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    operation="embedding",
+                    category="embedding",
+                    provider=embedder.provider_name,
+                    model=embedder.model_id,
+                    collection_name=collection_name,
+                    input_tokens=approx_tokens,
+                    output_tokens=0,
+                    total_tokens=approx_tokens,
+                    cost_usd=cost.total_cost_usd,
+                    latency_ms=emb_ms,
+                    status="ok",
+                ),
+                is_billed=True,
+            )
+
+    with _tracer.start_as_current_span(
+        "chroma.upsert_document",
+        attributes={
+            "chroma.collection": collection_name,
+            "chroma.chunk_count": len(chunks),
+            "chroma.title": title,
+        },
+    ):
+        doc_id = store.upsert_document(
+            collection_name=collection_name,
+            title=title,
+            source_type=source_type,
+            chunks=chunks,
+            embeddings=embeddings,
+            embedding_model=embedder.model_id,
+            extra_metadata=extra_metadata,
+        )
+
     elapsed_ms = int((time.perf_counter() - started) * 1000)
+    logger.info(
+        "Ingested document '%s' (%d chunks) into '%s' in %d ms",
+        title,
+        len(chunks),
+        collection_name,
+        elapsed_ms,
+        extra={
+            "doc_id": doc_id,
+            "collection_name": collection_name,
+            "chunk_count": len(chunks),
+            "embedding_model": embedder.model_id,
+            "duration_ms": elapsed_ms,
+            "cost_usd": cost.total_cost_usd,
+        },
+    )
     return IngestResponse(
         doc_id=doc_id,
         collection_name=collection_name,
@@ -106,39 +178,48 @@ async def parse_and_preview_chunks(
         )
 
     try:
-        if file is not None:
-            data = await file.read()
-            if len(data) > settings.max_upload_bytes:
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"File exceeds the {settings.max_upload_mb} MB upload limit.",
+        with _tracer.start_as_current_span(
+            "ingest.parse_preview",
+            attributes={
+                "ingest.strategy": strategy,
+                "ingest.chunk_size": chunk_size,
+                "ingest.chunk_overlap": chunk_overlap,
+                "ingest.has_file": file is not None,
+            },
+        ):
+            if file is not None:
+                data = await file.read()
+                if len(data) > settings.max_upload_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File exceeds the {settings.max_upload_mb} MB upload limit.",
+                    )
+                document = parse_upload(
+                    filename=file.filename or "upload.txt",
+                    data=data,
+                    title_override=title,
                 )
-            document = parse_upload(
-                filename=file.filename or "upload.txt",
-                data=data,
-                title_override=title,
-            )
+                chunks = chunk_text(
+                    text=document.text,
+                    strategy=strategy,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                )
+                return ParsePreviewResponse(
+                    document=document,
+                    strategy=strategy,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                    chunks=chunks,
+                )
+
+            document = parse_raw_text(title=title, raw_text=raw_text or "")
             chunks = chunk_text(
                 text=document.text,
                 strategy=strategy,
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
             )
-            return ParsePreviewResponse(
-                document=document,
-                strategy=strategy,
-                chunk_size=chunk_size,
-                chunk_overlap=chunk_overlap,
-                chunks=chunks,
-            )
-
-        document = parse_raw_text(title=title, raw_text=raw_text or "")
-        chunks = chunk_text(
-            text=document.text,
-            strategy=strategy,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
-        )
     except UnsupportedFileTypeError as exc:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -205,6 +286,7 @@ def ingest_chunks(
     payload: IngestRequest,
     store: ChromaStore = Depends(get_store),
     embedder: EmbeddingProvider = Depends(get_embedder),
+    telemetry_store: TelemetryStore = Depends(get_telemetry_store),
 ) -> IngestResponse:
     """Embed prepared document chunks and store them in ChromaDB."""
     try:
@@ -216,6 +298,7 @@ def ingest_chunks(
             extra_metadata=payload.extra_metadata,
             store=store,
             embedder=embedder,
+            telemetry_store=telemetry_store,
         )
     except CollectionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -236,6 +319,7 @@ def ingest_batch(
     payload: BatchIngestRequest,
     store: ChromaStore = Depends(get_store),
     embedder: EmbeddingProvider = Depends(get_embedder),
+    telemetry_store: TelemetryStore = Depends(get_telemetry_store),
 ) -> BatchIngestResponse:
     """Embed and store multiple prepared documents into a ChromaDB collection."""
     started = time.perf_counter()
@@ -252,6 +336,7 @@ def ingest_batch(
                 extra_metadata=merged_meta,
                 store=store,
                 embedder=embedder,
+                telemetry_store=telemetry_store,
             )
             results.append(res)
     except CollectionNotFoundError as exc:

@@ -9,8 +9,17 @@ from pydantic_ai.models import Model
 
 from app.config import settings
 from app.db import ChromaStore
-from app.deps import get_embedder, get_model_resolver, get_store, get_workflow_store
+from app.deps import (
+    get_embedder,
+    get_model_resolver,
+    get_observability,
+    get_store,
+    get_telemetry_store,
+    get_workflow_store,
+)
 from app.embeddings import EmbeddingProvider
+from app.models import DeleteResourceResponse
+from app.observability import ObservabilityRuntime, TelemetryStore
 from app.workflows import (
     ProviderStatus,
     WorkflowDefinition,
@@ -96,17 +105,17 @@ def update_workflow(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
-@router.delete("/{workflow_id}")
+@router.delete("/{workflow_id}", response_model=DeleteResourceResponse)
 def delete_workflow(
     workflow_id: str,
     workflow_store: WorkflowStore = Depends(get_workflow_store),
-) -> dict[str, str]:
+) -> DeleteResourceResponse:
     """Delete a workflow definition and its run history."""
     try:
         workflow_store.delete_workflow(workflow_id)
     except WorkflowNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    return {"deleted": workflow_id}
+    return DeleteResourceResponse(deleted=workflow_id)
 
 
 @router.get("/{workflow_id}/runs", response_model=list[WorkflowRunRecord])
@@ -131,6 +140,8 @@ async def run_workflow_sync(
     chroma_store: ChromaStore = Depends(get_store),
     embedder: EmbeddingProvider = Depends(get_embedder),
     model_resolver: Callable[[str], Model | str] = Depends(get_model_resolver),
+    telemetry_store: TelemetryStore = Depends(get_telemetry_store),
+    observability: ObservabilityRuntime = Depends(get_observability),
 ) -> WorkflowRunRecord:
     """Execute a custom workflow synchronously and return its persisted run record."""
     try:
@@ -147,6 +158,8 @@ async def run_workflow_sync(
         chroma_store=chroma_store,
         embedder=embedder,
         model_resolver=model_resolver,
+        telemetry_store=telemetry_store,
+        observability=observability,
     )
 
 
@@ -158,6 +171,8 @@ async def run_workflow_stream(
     chroma_store: ChromaStore = Depends(get_store),
     embedder: EmbeddingProvider = Depends(get_embedder),
     model_resolver: Callable[[str], Model | str] = Depends(get_model_resolver),
+    telemetry_store: TelemetryStore = Depends(get_telemetry_store),
+    observability: ObservabilityRuntime = Depends(get_observability),
 ) -> StreamingResponse:
     """Execute a custom workflow and stream live step/token SSE events."""
     try:
@@ -182,6 +197,8 @@ async def run_workflow_stream(
                 embedder=embedder,
                 model_resolver=model_resolver,
                 emit_event=_emit,
+                telemetry_store=telemetry_store,
+                observability=observability,
             )
         finally:
             await queue.put(None)
