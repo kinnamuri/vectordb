@@ -103,3 +103,49 @@ def test_ingest_search_inspect_and_delete_lifecycle(client: TestClient):
 
     # Delete collection
     assert client.delete("/api/collections/knowledge_base").status_code == 200
+
+
+def test_batch_parse_preview_and_batch_ingest(client: TestClient):
+    batch_preview_res = client.post(
+        "/api/parse-preview/batch",
+        files=[
+            ("files", ("alpha.txt", b"Alpha document discusses semantic retrieval.", "text/plain")),
+            ("files", ("beta.md", b"# Beta\n\nBeta covers vector embeddings.", "text/markdown")),
+            ("files", ("bad.exe", b"binary", "application/octet-stream")),
+        ],
+        data={"strategy": "recursive", "chunk_size": "200", "chunk_overlap": "20"},
+    )
+    assert batch_preview_res.status_code == 200
+    items = batch_preview_res.json()["results"]
+    assert len(items) == 3
+    assert items[0]["status"] == "ok"
+    assert items[1]["status"] == "ok"
+    assert items[2]["status"] == "error"
+
+    ok_docs = [item["preview"] for item in items if item["status"] == "ok"]
+    batch_ingest_res = client.post(
+        "/api/ingest/batch",
+        json={
+            "collection_name": "documents",
+            "documents": [
+                {
+                    "title": preview["document"]["title"],
+                    "source_type": preview["document"]["source_type"],
+                    "chunks": [
+                        {"text": c["text"], "metadata": c["metadata"]}
+                        for c in preview["chunks"]
+                    ],
+                }
+                for preview in ok_docs
+            ],
+            "extra_metadata": {"batch": "nightly"},
+        },
+    )
+    assert batch_ingest_res.status_code == 201
+    body = batch_ingest_res.json()
+    assert body["total_documents"] == 2
+    assert body["total_chunks"] == sum(len(p["chunks"]) for p in ok_docs)
+
+    stored_docs = client.get("/api/collections/documents/documents").json()
+    assert len(stored_docs) == 2
+    assert all(d["metadata"].get("batch") == "nightly" for d in stored_docs)

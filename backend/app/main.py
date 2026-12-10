@@ -3,14 +3,15 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import collections, documents, health, ingest, search
+from app.api.routes import collections, documents, health, ingest, search, workflows
 from app.config import settings
-from app.deps import get_store
+from app.deps import get_store, get_workflow_store
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     get_store()
+    get_workflow_store()
     yield
 
 
@@ -35,6 +36,7 @@ def create_app() -> FastAPI:
     app.include_router(ingest.router, prefix="/api")
     app.include_router(documents.router, prefix="/api")
     app.include_router(search.router, prefix="/api")
+    app.include_router(workflows.router, prefix="/api")
 
     return app
 

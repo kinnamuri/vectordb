@@ -67,6 +67,52 @@ class IngestResponse(BaseModel):
     duration_ms: int
 
 
+class BatchFilePreviewItem(BaseModel):
+    """Per-file result returned by /api/parse-preview/batch."""
+
+    filename: str
+    status: Literal["ok", "error"]
+    preview: ParsePreviewResponse | None = None
+    error: str | None = None
+
+
+class BatchParsePreviewResponse(BaseModel):
+    """Response returned by /api/parse-preview/batch."""
+
+    strategy: ChunkStrategy
+    chunk_size: int
+    chunk_overlap: int
+    results: list[BatchFilePreviewItem]
+
+
+class BatchIngestDocumentInput(BaseModel):
+    """Single document entry inside a batch ingest request."""
+
+    title: str = Field(..., min_length=1, max_length=255)
+    source_type: SourceType = "text"
+    chunks: list[IngestChunkInput] = Field(..., min_length=1)
+    extra_metadata: dict[str, MetadataValue] = Field(default_factory=dict)
+
+
+class BatchIngestRequest(BaseModel):
+    """Request payload for /api/ingest/batch."""
+
+    collection_name: str = Field(..., min_length=1, max_length=63)
+    documents: list[BatchIngestDocumentInput] = Field(..., min_length=1)
+    extra_metadata: dict[str, MetadataValue] = Field(default_factory=dict)
+
+
+class BatchIngestResponse(BaseModel):
+    """Response payload returned after storing multiple documents in ChromaDB."""
+
+    collection_name: str
+    results: list[IngestResponse]
+    total_documents: int
+    total_chunks: int
+    embedding_model: str
+    duration_ms: int
+
+
 class CollectionInfo(BaseModel):
     """Summary of a ChromaDB collection."""
 

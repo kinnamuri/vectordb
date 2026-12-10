@@ -6,8 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.db import ChromaStore
-from app.deps import get_embedder, get_store
+from app.deps import get_embedder, get_store, get_workflow_store
 from app.main import create_app
+from app.workflows import WorkflowStore
 
 
 class DeterministicFakeEmbedder:
@@ -43,10 +44,18 @@ def temp_store(tmp_path: Path) -> ChromaStore:
 
 
 @pytest.fixture()
-def client(temp_store: ChromaStore) -> TestClient:
+def temp_workflow_store(tmp_path: Path) -> WorkflowStore:
+    store = WorkflowStore(db_path=tmp_path / "workflows.sqlite3")
+    yield store
+    store.close()
+
+
+@pytest.fixture()
+def client(temp_store: ChromaStore, temp_workflow_store: WorkflowStore) -> TestClient:
     app = create_app()
     fake_embedder = DeterministicFakeEmbedder()
     app.dependency_overrides[get_store] = lambda: temp_store
     app.dependency_overrides[get_embedder] = lambda: fake_embedder
+    app.dependency_overrides[get_workflow_store] = lambda: temp_workflow_store
     with TestClient(app) as test_client:
         yield test_client

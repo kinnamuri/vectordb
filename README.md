@@ -41,3 +41,16 @@ uv run ruff check .
 cd frontend
 npm run build
 ```
+
+## Security Pre-Commit Hooks
+
+Pre-commit hooks (`.pre-commit-config.yaml`) scan staged files for leaked API keys, private keys, large binaries, and `.env` / database files using `gitleaks`, `detect-secrets`, `pre-commit-hooks`, and `scripts/check_sensitive_files.py`.
+
+```bash
+# Install the git hook after syncing backend dev dependencies
+cd backend && uv sync
+cd .. && backend/.venv/bin/pre-commit install
+
+# Run all security checks manually
+backend/.venv/bin/pre-commit run --all-files
+```

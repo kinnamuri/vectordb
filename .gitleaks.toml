@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Ignore security hook unit test fixtures"
+paths = [
+  '''^backend/tests/test_security_hook\.py$''',
+]

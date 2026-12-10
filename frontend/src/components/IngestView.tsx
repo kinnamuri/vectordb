@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   CheckCircle2,
   Database,
   FileText,
@@ -12,6 +13,7 @@ import {
 import { useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
+  BatchIngestResponse,
   ChunkPreview,
   ChunkStrategy,
   IngestResponse,
@@ -25,6 +27,15 @@ interface MetaPair {
   value: string;
 }
 
+interface PreviewDocumentItem {
+  id: string;
+  filename: string;
+  status: "ok" | "error";
+  preview: ParsePreviewResponse | null;
+  editableChunks: ChunkPreview[];
+  error: string | null;
+}
+
 interface IngestViewProps {
   activeCollection: string;
   onIngestComplete: () => Promise<void>;
@@ -33,6 +44,10 @@ interface IngestViewProps {
 
 const ACCEPTED_EXTENSIONS = ".txt,.md,.markdown,.pdf,.docx";
 
+function fileKey(file: File): string {
+  return `${file.name}:${file.size}:${file.lastModified}`;
+}
+
 export function IngestView({
   activeCollection,
   onIngestComplete,
@@ -40,7 +55,7 @@ export function IngestView({
 }: IngestViewProps) {
   const [inputMode, setInputMode] = useState<"text" | "file">("text");
   const [rawText, setRawText] = useState("");
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
   const [title, setTitle] = useState("");
 
@@ -49,30 +64,47 @@ export function IngestView({
   const [chunkOverlap, setChunkOverlap] = useState(120);
   const [metaPairs, setMetaPairs] = useState<MetaPair[]>([]);
 
-  const [preview, setPreview] = useState<ParsePreviewResponse | null>(null);
-  const [editableChunks, setEditableChunks] = useState<ChunkPreview[]>([]);
+  const [previewDocs, setPreviewDocs] = useState<PreviewDocumentItem[]>([]);
+  const [activePreviewId, setActivePreviewId] = useState<string>("");
   const [previewLoading, setPreviewLoading] = useState(false);
   const [ingestLoading, setIngestLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastIngest, setLastIngest] = useState<IngestResponse | null>(null);
+  const [lastBatchIngest, setLastBatchIngest] = useState<BatchIngestResponse | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const metaIdRef = useRef(1);
 
-  function handleFilePick(file: File | null) {
-    if (!file) return;
-    setSelectedFile(file);
+  function addFiles(incoming: FileList | File[] | null) {
+    if (!incoming || incoming.length === 0) return;
+    const nextList = Array.from(incoming);
+    setSelectedFiles((prev) => {
+      const seen = new Set(prev.map(fileKey));
+      const merged = [...prev];
+      for (const f of nextList) {
+        if (!seen.has(fileKey(f))) {
+          seen.add(fileKey(f));
+          merged.push(f);
+        }
+      }
+      return merged;
+    });
     setError(null);
     setLastIngest(null);
+    setLastBatchIngest(null);
+  }
+
+  function removeFile(target: File) {
+    const key = fileKey(target);
+    setSelectedFiles((prev) => prev.filter((f) => fileKey(f) !== key));
   }
 
   function handleDrop(event: React.DragEvent) {
     event.preventDefault();
     setDragging(false);
-    const file = event.dataTransfer.files?.[0];
-    if (file) {
+    if (event.dataTransfer.files?.length > 0) {
       setInputMode("file");
-      handleFilePick(file);
+      addFiles(event.dataTransfer.files);
     }
   }
 
@@ -92,13 +124,14 @@ export function IngestView({
     event.preventDefault();
     setError(null);
     setLastIngest(null);
+    setLastBatchIngest(null);
 
     if (inputMode === "text" && !rawText.trim()) {
       setError("Paste some text before previewing chunks.");
       return;
     }
-    if (inputMode === "file" && !selectedFile) {
-      setError("Select a .txt, .md, .pdf, or .docx file first.");
+    if (inputMode === "file" && selectedFiles.length === 0) {
+      setError("Select one or more .txt, .md, .pdf, or .docx files first.");
       return;
     }
     if (chunkOverlap >= chunkSize) {
@@ -108,47 +141,109 @@ export function IngestView({
 
     setPreviewLoading(true);
     try {
-      const response = await api.parsePreview({
-        file: inputMode === "file" ? selectedFile : null,
-        rawText: inputMode === "text" ? rawText : undefined,
-        title,
-        strategy,
-        chunkSize,
-        chunkOverlap,
-      });
-      setPreview(response);
-      setEditableChunks(response.chunks);
+      if (inputMode === "text" || selectedFiles.length === 1) {
+        const response = await api.parsePreview({
+          file: inputMode === "file" ? selectedFiles[0] : null,
+          rawText: inputMode === "text" ? rawText : undefined,
+          title,
+          strategy,
+          chunkSize,
+          chunkOverlap,
+        });
+        const item: PreviewDocumentItem = {
+          id: "doc-0",
+          filename: inputMode === "file" ? selectedFiles[0].name : response.document.title,
+          status: "ok",
+          preview: response,
+          editableChunks: response.chunks,
+          error: null,
+        };
+        setPreviewDocs([item]);
+        setActivePreviewId(item.id);
+      } else {
+        const batchRes = await api.parsePreviewBatch({
+          files: selectedFiles,
+          strategy,
+          chunkSize,
+          chunkOverlap,
+        });
+        const items: PreviewDocumentItem[] = batchRes.results.map((res, idx) => ({
+          id: `doc-${idx}`,
+          filename: res.filename,
+          status: res.status,
+          preview: res.preview,
+          editableChunks: res.preview?.chunks ?? [],
+          error: res.error,
+        }));
+        setPreviewDocs(items);
+        setActivePreviewId(items[0]?.id ?? "");
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to parse document.");
+      setError(err instanceof Error ? err.message : "Failed to parse document(s).");
     } finally {
       setPreviewLoading(false);
     }
   }
 
-  function updateChunkText(index: number, nextText: string) {
-    setEditableChunks((prev) =>
-      prev.map((chunk) =>
-        chunk.index === index
+  function updateChunkText(docId: string, chunkIndex: number, nextText: string) {
+    setPreviewDocs((prev) =>
+      prev.map((doc) =>
+        doc.id === docId
           ? {
-              ...chunk,
-              text: nextText,
-              char_count: nextText.length,
-              approx_tokens: Math.max(1, Math.ceil(nextText.length / 4)),
+              ...doc,
+              editableChunks: doc.editableChunks.map((chunk) =>
+                chunk.index === chunkIndex
+                  ? {
+                      ...chunk,
+                      text: nextText,
+                      char_count: nextText.length,
+                      approx_tokens: Math.max(1, Math.ceil(nextText.length / 4)),
+                    }
+                  : chunk
+              ),
             }
-          : chunk
+          : doc
       )
     );
   }
 
-  function removeChunk(index: number) {
-    setEditableChunks((prev) => prev.filter((chunk) => chunk.index !== index));
+  function removeChunk(docId: string, chunkIndex: number) {
+    setPreviewDocs((prev) =>
+      prev.map((doc) =>
+        doc.id === docId
+          ? {
+              ...doc,
+              editableChunks: doc.editableChunks.filter((chunk) => chunk.index !== chunkIndex),
+            }
+          : doc
+      )
+    );
   }
 
+  function removePreviewDoc(docId: string) {
+    setPreviewDocs((prev) => {
+      const next = prev.filter((doc) => doc.id !== docId);
+      if (activePreviewId === docId) {
+        setActivePreviewId(next[0]?.id ?? "");
+      }
+      return next;
+    });
+  }
+
+  const readyDocs = previewDocs.filter(
+    (d) =>
+      d.status === "ok" &&
+      d.preview !== null &&
+      d.editableChunks.some((c) => c.text.trim().length > 0)
+  );
+  const totalChunksToIngest = readyDocs.reduce(
+    (sum, doc) => sum + doc.editableChunks.filter((c) => c.text.trim().length > 0).length,
+    0
+  );
+
   async function handleIngest() {
-    if (!preview || !activeCollection) return;
-    const validChunks = editableChunks.filter((c) => c.text.trim().length > 0);
-    if (validChunks.length === 0) {
-      setError("At least one non-empty chunk is required to store in the database.");
+    if (!activeCollection || readyDocs.length === 0) {
+      setError("At least one document with a non-empty chunk is required.");
       return;
     }
 
@@ -163,15 +258,35 @@ export function IngestView({
 
     setIngestLoading(true);
     setError(null);
+    setLastIngest(null);
+    setLastBatchIngest(null);
+
     try {
-      const result = await api.ingestChunks({
-        collection_name: activeCollection,
-        title: preview.document.title,
-        source_type: preview.document.source_type,
-        chunks: validChunks.map((c) => ({ text: c.text, metadata: c.metadata })),
-        extra_metadata: extraMetadata,
-      });
-      setLastIngest(result);
+      if (readyDocs.length === 1 && previewDocs.length === 1) {
+        const doc = readyDocs[0];
+        const validChunks = doc.editableChunks.filter((c) => c.text.trim().length > 0);
+        const result = await api.ingestChunks({
+          collection_name: activeCollection,
+          title: doc.preview!.document.title,
+          source_type: doc.preview!.document.source_type,
+          chunks: validChunks.map((c) => ({ text: c.text, metadata: c.metadata })),
+          extra_metadata: extraMetadata,
+        });
+        setLastIngest(result);
+      } else {
+        const result = await api.ingestBatch({
+          collection_name: activeCollection,
+          documents: readyDocs.map((doc) => ({
+            title: doc.preview!.document.title,
+            source_type: doc.preview!.document.source_type,
+            chunks: doc.editableChunks
+              .filter((c) => c.text.trim().length > 0)
+              .map((c) => ({ text: c.text, metadata: c.metadata })),
+          })),
+          extra_metadata: extraMetadata,
+        });
+        setLastBatchIngest(result);
+      }
       await onIngestComplete();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to store chunks in ChromaDB.");
@@ -180,14 +295,18 @@ export function IngestView({
     }
   }
 
+  const activeDoc =
+    previewDocs.find((doc) => doc.id === activePreviewId) ?? previewDocs[0] ?? null;
+
   return (
     <div>
       <div className="section-header">
         <div>
           <h2 className="section-title">Parse, Chunk &amp; Store Documents</h2>
           <p className="section-subtitle">
-            Upload a document or paste text, inspect how it splits across boundaries, then embed and
-            persist the chunks into <span className="mono">{activeCollection || "documents"}</span>.
+            Upload one or multiple documents or paste text, inspect how they split across
+            boundaries, then embed and persist chunks into{" "}
+            <span className="mono">{activeCollection || "documents"}</span>.
           </p>
         </div>
       </div>
@@ -228,12 +347,40 @@ export function IngestView({
         </div>
       )}
 
+      {lastBatchIngest && (
+        <div className="banner banner-success" style={{ marginBottom: 16 }}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <CheckCircle2 size={16} />
+            Stored <strong>{lastBatchIngest.total_chunks}</strong> chunks across{" "}
+            <strong>{lastBatchIngest.total_documents}</strong> documents into{" "}
+            <span className="mono">{lastBatchIngest.collection_name}</span> (
+            {lastBatchIngest.duration_ms} ms)
+          </span>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onNavigateTab("search")}
+            >
+              Query Collection
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onNavigateTab("documents")}
+            >
+              View Documents
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="workbench-grid">
         {/* Left: Input & Chunking Controls */}
         <form className="panel" onSubmit={handlePreview}>
           <div className="panel-header">
             <h3 className="panel-title">Document Input</h3>
-            <div className="segmented" style={{ width: 200 }}>
+            <div className="segmented" style={{ width: 214 }}>
               <button
                 type="button"
                 className={`segmented-btn ${inputMode === "text" ? "active" : ""}`}
@@ -248,27 +395,29 @@ export function IngestView({
                 onClick={() => setInputMode("file")}
               >
                 <UploadCloud size={14} />
-                Upload File
+                Upload Files
               </button>
             </div>
           </div>
 
           <div className="panel-body">
-            <div className="field">
-              <label htmlFor="doc-title" className="field-label">
-                Document Title
-                <span style={{ fontWeight: 400, color: "var(--ink-muted)" }}>Optional</span>
-              </label>
-              <input
-                id="doc-title"
-                className="text-input"
-                placeholder={
-                  inputMode === "file" ? "Defaults to filename" : "e.g. Q4 Architecture Notes"
-                }
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-              />
-            </div>
+            {(inputMode === "text" || selectedFiles.length <= 1) && (
+              <div className="field">
+                <label htmlFor="doc-title" className="field-label">
+                  Document Title
+                  <span style={{ fontWeight: 400, color: "var(--ink-muted)" }}>Optional</span>
+                </label>
+                <input
+                  id="doc-title"
+                  className="text-input"
+                  placeholder={
+                    inputMode === "file" ? "Defaults to filename" : "e.g. Q4 Architecture Notes"
+                  }
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                />
+              </div>
+            )}
 
             {inputMode === "text" ? (
               <div className="field">
@@ -288,7 +437,18 @@ export function IngestView({
               </div>
             ) : (
               <div className="field">
-                <span className="field-label">Source File (.txt, .md, .pdf, .docx)</span>
+                <div className="field-label">
+                  <span>Source Files (.txt, .md, .pdf, .docx)</span>
+                  {selectedFiles.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setSelectedFiles([])}
+                    >
+                      Clear all ({selectedFiles.length})
+                    </button>
+                  )}
+                </div>
                 <div
                   className={`dropzone ${dragging ? "dragging" : ""}`}
                   onClick={() => fileInputRef.current?.click()}
@@ -309,31 +469,44 @@ export function IngestView({
                 >
                   <UploadCloud size={22} color="var(--accent)" />
                   <div style={{ fontWeight: 550 }}>
-                    Drop a document here or click to browse
+                    Drop one or multiple documents here, or click to browse
                   </div>
-                  <div className="dropzone-hint">Supports TXT, Markdown, PDF, and DOCX (up to 20 MB)</div>
+                  <div className="dropzone-hint">
+                    Supports TXT, Markdown, PDF, and DOCX (up to 20 MB per file)
+                  </div>
                   <input
                     ref={fileInputRef}
                     type="file"
+                    multiple
                     accept={ACCEPTED_EXTENSIONS}
                     style={{ display: "none" }}
-                    onChange={(e) => handleFilePick(e.target.files?.[0] ?? null)}
+                    onChange={(e) => {
+                      addFiles(e.target.files);
+                      e.target.value = "";
+                    }}
                   />
                 </div>
 
-                {selectedFile && (
-                  <div className="file-selected-bar">
-                    <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {selectedFile.name} ({Math.max(1, Math.round(selectedFile.size / 1024))} KB)
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => setSelectedFile(null)}
-                      aria-label="Remove selected file"
-                    >
-                      <X size={14} />
-                    </button>
+                {selectedFiles.length > 0 && (
+                  <div className="file-queue-list">
+                    {selectedFiles.map((file) => (
+                      <div className="file-selected-bar" key={fileKey(file)}>
+                        <span
+                          className="mono"
+                          style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                        >
+                          {file.name} ({Math.max(1, Math.round(file.size / 1024))} KB)
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => removeFile(file)}
+                          aria-label={`Remove ${file.name}`}
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
@@ -464,7 +637,9 @@ export function IngestView({
               ) : (
                 <>
                   <Scissors size={15} />
-                  Preview Chunks
+                  {inputMode === "file" && selectedFiles.length > 1
+                    ? `Preview Chunks (${selectedFiles.length} files)`
+                    : "Preview Chunks"}
                 </>
               )}
             </button>
@@ -478,7 +653,7 @@ export function IngestView({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!preview || editableChunks.length === 0 || ingestLoading}
+              disabled={readyDocs.length === 0 || ingestLoading}
               onClick={handleIngest}
             >
               {ingestLoading ? (
@@ -489,82 +664,139 @@ export function IngestView({
               ) : (
                 <>
                   <Database size={15} />
-                  Embed &amp; Store ({editableChunks.length})
+                  {readyDocs.length > 1
+                    ? `Embed & Store All (${totalChunksToIngest} chunks · ${readyDocs.length} docs)`
+                    : `Embed & Store (${totalChunksToIngest})`}
                 </>
               )}
             </button>
           </div>
 
-          {!preview ? (
+          {previewDocs.length === 0 ? (
             <div className="empty-state">
               <Scissors size={28} color="var(--ink-muted)" />
               <strong style={{ color: "var(--ink-primary)" }}>No chunks previewed yet</strong>
               <p>
-                Paste text or drop a document on the left, tune your chunk size and strategy, then
-                click <strong>Preview Chunks</strong> to inspect before storing in ChromaDB.
+                Paste text or drop one or more documents on the left, tune your chunk size and
+                strategy, then click <strong>Preview Chunks</strong> to inspect before storing in
+                ChromaDB.
               </p>
             </div>
           ) : (
             <>
-              <div className="stats-strip">
-                <span className="stat-item">
-                  Title: <strong>{preview.document.title}</strong>
-                </span>
-                <span className="stat-item">
-                  Type: <strong className="mono">{preview.document.source_type}</strong>
-                </span>
-                {preview.document.page_count !== null && (
-                  <span className="stat-item">
-                    Pages: <strong>{preview.document.page_count}</strong>
-                  </span>
-                )}
-                <span className="stat-item">
-                  Total Chars: <strong>{preview.document.char_count.toLocaleString()}</strong>
-                </span>
-                <span className="stat-item">
-                  Chunks: <strong>{editableChunks.length}</strong>
-                </span>
-              </div>
-
-              {editableChunks.length === 0 ? (
-                <div className="empty-state">
-                  <p>All chunks were removed. Click Preview Chunks to regenerate.</p>
-                </div>
-              ) : (
-                <div className="chunk-list">
-                  {editableChunks.map((chunk, position) => (
-                    <div className="chunk-row" key={chunk.index}>
-                      <div className="chunk-row-header">
-                        <div className="chunk-meta-group">
-                          <span className="badge badge-accent mono">
-                            Chunk #{position + 1}
+              {previewDocs.length > 1 && (
+                <div className="batch-tabs-strip">
+                  {previewDocs.map((doc) => {
+                    const isSelected = activeDoc?.id === doc.id;
+                    return (
+                      <div
+                        key={doc.id}
+                        className={`batch-doc-pill ${isSelected ? "active" : ""} ${
+                          doc.status === "error" ? "error" : ""
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          className="batch-doc-pill-btn"
+                          onClick={() => setActivePreviewId(doc.id)}
+                        >
+                          <span className="batch-doc-name">{doc.filename}</span>
+                          <span className="badge mono">
+                            {doc.status === "error" ? "error" : `${doc.editableChunks.length}`}
                           </span>
-                          <span className="badge tabular">
-                            {chunk.char_count} chars · ~{chunk.approx_tokens} tok
-                          </span>
-                          {typeof chunk.metadata.section === "string" && (
-                            <span className="badge">{chunk.metadata.section}</span>
-                          )}
-                        </div>
+                        </button>
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          onClick={() => removeChunk(chunk.index)}
-                          title="Exclude this chunk"
+                          style={{ padding: "2px 4px" }}
+                          onClick={() => removePreviewDoc(doc.id)}
+                          title="Exclude file from batch"
                         >
-                          <Trash2 size={14} />
-                          Remove
+                          <X size={12} />
                         </button>
                       </div>
-                      <textarea
-                        className="chunk-editor"
-                        value={chunk.text}
-                        onChange={(e) => updateChunkText(chunk.index, e.target.value)}
-                        aria-label={`Chunk ${position + 1} text`}
-                      />
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
+              )}
+
+              {activeDoc?.status === "error" ? (
+                <div className="empty-state">
+                  <AlertCircle size={26} color="var(--danger)" />
+                  <strong style={{ color: "var(--danger)" }}>
+                    Failed to parse {activeDoc.filename}
+                  </strong>
+                  <p>{activeDoc.error}</p>
+                </div>
+              ) : (
+                activeDoc?.preview && (
+                  <>
+                    <div className="stats-strip">
+                      <span className="stat-item">
+                        Title: <strong>{activeDoc.preview.document.title}</strong>
+                      </span>
+                      <span className="stat-item">
+                        Type:{" "}
+                        <strong className="mono">{activeDoc.preview.document.source_type}</strong>
+                      </span>
+                      {activeDoc.preview.document.page_count !== null && (
+                        <span className="stat-item">
+                          Pages: <strong>{activeDoc.preview.document.page_count}</strong>
+                        </span>
+                      )}
+                      <span className="stat-item">
+                        Total Chars:{" "}
+                        <strong>{activeDoc.preview.document.char_count.toLocaleString()}</strong>
+                      </span>
+                      <span className="stat-item">
+                        Chunks: <strong>{activeDoc.editableChunks.length}</strong>
+                      </span>
+                    </div>
+
+                    {activeDoc.editableChunks.length === 0 ? (
+                      <div className="empty-state">
+                        <p>All chunks were removed. Click Preview Chunks to regenerate.</p>
+                      </div>
+                    ) : (
+                      <div className="chunk-list">
+                        {activeDoc.editableChunks.map((chunk, position) => (
+                          <div className="chunk-row" key={`${activeDoc.id}-${chunk.index}`}>
+                            <div className="chunk-row-header">
+                              <div className="chunk-meta-group">
+                                <span className="badge badge-accent mono">
+                                  Chunk #{position + 1}
+                                </span>
+                                <span className="badge tabular">
+                                  {chunk.char_count} chars · ~{chunk.approx_tokens} tok
+                                </span>
+                                {typeof chunk.metadata.section === "string" && (
+                                  <span className="badge">{chunk.metadata.section}</span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => removeChunk(activeDoc.id, chunk.index)}
+                                title="Exclude this chunk"
+                              >
+                                <Trash2 size={14} />
+                                Remove
+                              </button>
+                            </div>
+                            <textarea
+                              className="chunk-editor"
+                              value={chunk.text}
+                              onChange={(e) =>
+                                updateChunkText(activeDoc.id, chunk.index, e.target.value)
+                              }
+                              aria-label={`Chunk ${position + 1} text`}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )
               )}
             </>
           )}

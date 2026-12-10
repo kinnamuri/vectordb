@@ -1,8 +1,8 @@
-import { Database, FolderPlus, Layers, Search, Upload } from "lucide-react";
+import { Database, FolderPlus, Layers, Search, Upload, Workflow } from "lucide-react";
 import { useState } from "react";
 import type { CollectionInfo, HealthInfo } from "../types";
 
-export type ActiveTab = "ingest" | "search" | "documents";
+export type ActiveTab = "ingest" | "search" | "documents" | "workflows";
 
 interface HeaderBarProps {
   activeTab: ActiveTab;
@@ -81,6 +81,14 @@ export function HeaderBar({
             >
               <Layers size={15} />
               Documents
+            </button>
+            <button
+              type="button"
+              className={`nav-tab ${activeTab === "workflows" ? "active" : ""}`}
+              onClick={() => onSelectTab("workflows")}
+            >
+              <Workflow size={15} />
+              Workflows
             </button>
           </nav>
 

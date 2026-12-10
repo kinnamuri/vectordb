@@ -4,6 +4,7 @@ import { DocumentsView } from "./components/DocumentsView";
 import { HeaderBar, type ActiveTab } from "./components/HeaderBar";
 import { IngestView } from "./components/IngestView";
 import { SearchView } from "./components/SearchView";
+import { WorkflowsView } from "./components/WorkflowsView";
 import type { CollectionInfo, DocumentSummary, HealthInfo } from "./types";
 
 export function App() {
@@ -124,6 +125,14 @@ export function App() {
             loading={docsLoading}
             onRefresh={() => refreshWorkspace(activeCollection)}
             onDeleteCollection={handleDeleteCollection}
+          />
+        )}
+
+        {activeTab === "workflows" && (
+          <WorkflowsView
+            activeCollection={activeCollection}
+            collections={collections}
+            onWorkspaceChanged={() => refreshWorkspace(activeCollection)}
           />
         )}
       </main>

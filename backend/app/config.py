@@ -2,22 +2,28 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+
 
 class AppSettings(BaseSettings):
     """Application configuration loaded from environment variables or .env."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(str(_BACKEND_DIR / ".env"), ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
 
     chroma_path: str = "./data/chroma"
+    workflows_db_path: str = "./data/workflows.sqlite3"
     default_collection: str = "documents"
     embedding_provider: str = "fastembed"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     openai_api_key: str = ""
+    anthropic_api_key: str = ""
     gemini_api_key: str = ""
+    google_api_key: str = ""
+    default_llm_model: str = "openai:gpt-4o-mini"
     max_upload_mb: int = 20
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
@@ -33,6 +39,15 @@ class AppSettings(BaseSettings):
             backend_root = Path(__file__).resolve().parent.parent
             path = backend_root / path
         path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_workflows_db_path(self) -> Path:
+        path = Path(self.workflows_db_path)
+        if not path.is_absolute():
+            backend_root = Path(__file__).resolve().parent.parent
+            path = backend_root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
 
