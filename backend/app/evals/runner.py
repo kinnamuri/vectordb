@@ -15,7 +15,12 @@ from pydantic_evals.dataset import increment_eval_metric
 
 from app.config import settings
 from app.db import ChromaStore
-from app.embeddings import EmbeddingProvider
+from app.embeddings import (
+    EmbedderResolver,
+    EmbeddingProvider,
+    resolve_collection_embedder,
+    resolve_embedding_provider,
+)
 from app.evals.evaluators import build_evaluator
 from app.evals.schemas import (
     EvalAssertionResult,
@@ -57,6 +62,7 @@ async def run_eval_dataset(
     model_resolver: ModelResolver,
     telemetry_store: TelemetryStore,
     observability: ObservabilityRuntime,
+    embedder_resolver: EmbedderResolver = resolve_embedding_provider,
 ) -> EvalRunRecord:
     """Execute a saved EvalDatasetRecord using pydantic-evals and persist the report."""
     run_id = uuid4().hex[:12]
@@ -118,18 +124,24 @@ async def run_eval_dataset(
     async def _eval_task(case_input: str) -> Any:
         trace_id, _ = get_current_trace_context()
         if dataset_record.target_type == "rag_search":
+            active_embedder = resolve_collection_embedder(
+                target_collection,
+                chroma_store,
+                embedder,
+                embedder_resolver=embedder_resolver,
+            )
             approx_tok = estimate_approx_tokens([case_input])
             emb_cost = estimate_embedding_cost(
-                embedder.provider_name, embedder.model_id, approx_tok
+                active_embedder.provider_name, active_embedder.model_id, approx_tok
             )
             with _tracer.start_as_current_span(
                 "embeddings.embed_query",
                 attributes={
-                    "embedding.provider": embedder.provider_name,
-                    "embedding.model": embedder.model_id,
+                    "embedding.provider": active_embedder.provider_name,
+                    "embedding.model": active_embedder.model_id,
                 },
             ):
-                query_vec = embedder.embed_query(case_input)
+                query_vec = active_embedder.embed_query(case_input)
 
             with _tracer.start_as_current_span(
                 "chroma.query",
@@ -141,7 +153,8 @@ async def run_eval_dataset(
                 matches = chroma_store.query(
                     collection_name=target_collection,
                     query_embedding=query_vec,
-                    embedding_model=embedder.model_id,
+                    embedding_model=active_embedder.model_id,
+                    embedding_provider=active_embedder.provider_name,
                     top_k=dataset_record.top_k,
                 )
                 q_span.set_attribute("chroma.match_count", len(matches))
@@ -165,6 +178,7 @@ async def run_eval_dataset(
             workflow_store=workflow_store,
             chroma_store=chroma_store,
             embedder=embedder,
+            embedder_resolver=embedder_resolver,
             model_resolver=model_resolver,
             telemetry_store=telemetry_store,
             observability=observability,

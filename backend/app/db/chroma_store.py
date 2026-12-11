@@ -10,6 +10,8 @@ from app.models import (
     CollectionInfo,
     DocumentDetail,
     DocumentSummary,
+    HnswIndexConfig,
+    IndexSpace,
     IngestChunkInput,
     MetadataValue,
     SearchMatch,
@@ -51,6 +53,30 @@ def _sanitize_metadata(meta: dict[str, Any]) -> dict[str, MetadataValue]:
     return cleaned
 
 
+def _extract_index_config(collection: Collection) -> HnswIndexConfig:
+    """Extract HNSW index settings from ChromaDB collection configuration."""
+    config_json = getattr(collection, "configuration_json", None) or {}
+    hnsw = config_json.get("hnsw") or {}
+    col_meta = collection.metadata or {}
+
+    raw_space = hnsw.get("space") or col_meta.get("hnsw:space") or "cosine"
+    space: IndexSpace = raw_space if raw_space in ("cosine", "l2", "ip") else "cosine"
+
+    return HnswIndexConfig(
+        space=space,
+        ef_construction=int(hnsw.get("ef_construction") or 100),
+        max_neighbors=int(hnsw.get("max_neighbors") or 16),
+        ef_search=int(hnsw.get("ef_search") or 100),
+    )
+
+
+def _distance_to_score(distance: float, space: IndexSpace) -> float:
+    """Normalize ChromaDB distance values into a [0, 1]-oriented similarity score."""
+    if space == "l2":
+        return round(1.0 / (1.0 + max(0.0, distance)), 4)
+    return max(0.0, round(1.0 - distance, 4))
+
+
 class ChromaStore:
     """Persistence and vector search layer backed by ChromaDB PersistentClient."""
 
@@ -59,10 +85,18 @@ class ChromaStore:
         self._default_collection = default_collection
         self._client = chromadb.PersistentClient(path=str(persist_path))
 
-    def ensure_default_collection(self, embedding_model: str) -> None:
+    def ensure_default_collection(
+        self,
+        embedding_model: str,
+        embedding_provider: str | None = None,
+    ) -> None:
         """Create the default collection if no collections exist yet."""
         if not self._client.list_collections():
-            self.create_collection(self._default_collection, embedding_model)
+            self.create_collection(
+                self._default_collection,
+                embedding_model=embedding_model,
+                embedding_provider=embedding_provider,
+            )
 
     def _get_collection(self, name: str) -> Collection:
         try:
@@ -70,48 +104,86 @@ class ChromaStore:
         except Exception as exc:
             raise CollectionNotFoundError(f"Collection '{name}' does not exist.") from exc
 
-    def _check_model_compatibility(self, collection: Collection, embedding_model: str) -> None:
+    def _check_model_compatibility(
+        self,
+        collection: Collection,
+        embedding_model: str,
+        embedding_provider: str | None = None,
+    ) -> None:
         col_meta = collection.metadata or {}
-        expected = col_meta.get("embedding_model")
-        if expected and expected != embedding_model:
+        expected_model = col_meta.get("embedding_model")
+        if expected_model and expected_model != embedding_model:
             raise EmbeddingModelMismatchError(
-                f"Collection '{collection.name}' uses embedding model '{expected}', "
+                f"Collection '{collection.name}' uses embedding model '{expected_model}', "
                 f"but active model is '{embedding_model}'."
             )
-
-    def list_collections(self) -> list[CollectionInfo]:
-        """List all ChromaDB collections along with chunk and document counts."""
-        results: list[CollectionInfo] = []
-        for col in self._client.list_collections():
-            chunk_count = col.count()
-            doc_ids: set[str] = set()
-            if chunk_count > 0:
-                payload = col.get(include=["metadatas"])
-                for meta in payload.get("metadatas") or []:
-                    if meta and "doc_id" in meta:
-                        doc_ids.add(str(meta["doc_id"]))
-            results.append(
-                CollectionInfo(
-                    name=col.name,
-                    chunk_count=chunk_count,
-                    document_count=len(doc_ids),
-                    embedding_model=(col.metadata or {}).get("embedding_model"),
-                )
+        expected_provider = col_meta.get("embedding_provider")
+        if expected_provider and embedding_provider and expected_provider != embedding_provider:
+            raise EmbeddingModelMismatchError(
+                f"Collection '{collection.name}' uses embedding provider '{expected_provider}', "
+                f"but active provider is '{embedding_provider}'."
             )
-        return sorted(results, key=lambda item: item.name.lower())
 
-    def create_collection(self, name: str, embedding_model: str) -> CollectionInfo:
-        """Create a cosine-indexed collection bound to the active embedding model."""
-        col = self._client.get_or_create_collection(
-            name=name,
-            metadata={"hnsw:space": "cosine", "embedding_model": embedding_model},
-        )
+    @staticmethod
+    def _build_collection_info(col: Collection) -> CollectionInfo:
+        chunk_count = col.count()
+        doc_ids: set[str] = set()
+        if chunk_count > 0:
+            payload = col.get(include=["metadatas"])
+            for meta in payload.get("metadatas") or []:
+                if meta and "doc_id" in meta:
+                    doc_ids.add(str(meta["doc_id"]))
+        col_meta = col.metadata or {}
         return CollectionInfo(
             name=col.name,
-            chunk_count=col.count(),
-            document_count=0,
-            embedding_model=(col.metadata or {}).get("embedding_model"),
+            chunk_count=chunk_count,
+            document_count=len(doc_ids),
+            embedding_provider=col_meta.get("embedding_provider"),
+            embedding_model=col_meta.get("embedding_model"),
+            index_config=_extract_index_config(col),
         )
+
+    def list_collections(self) -> list[CollectionInfo]:
+        """List all ChromaDB collections along with chunk, document, and index metadata."""
+        results = [self._build_collection_info(col) for col in self._client.list_collections()]
+        return sorted(results, key=lambda item: item.name.lower())
+
+    def get_collection_info(self, name: str) -> CollectionInfo:
+        """Fetch index and embedding metadata for a single collection."""
+        return self._build_collection_info(self._get_collection(name))
+
+    def create_collection(
+        self,
+        name: str,
+        embedding_model: str,
+        embedding_provider: str | None = None,
+        index_config: HnswIndexConfig | None = None,
+    ) -> CollectionInfo:
+        """Create an HNSW-indexed collection bound to its embedding spec and distance space."""
+        cfg = index_config or HnswIndexConfig()
+        metadata: dict[str, Any] = {"embedding_model": embedding_model}
+        if embedding_provider:
+            metadata["embedding_provider"] = embedding_provider
+
+        col = self._client.get_or_create_collection(
+            name=name,
+            configuration={
+                "hnsw": {
+                    "space": cfg.space,
+                    "ef_construction": cfg.ef_construction,
+                    "max_neighbors": cfg.max_neighbors,
+                    "ef_search": cfg.ef_search,
+                }
+            },
+            metadata=metadata,
+        )
+        return self._build_collection_info(col)
+
+    def update_collection_index(self, name: str, ef_search: int) -> CollectionInfo:
+        """Update mutable HNSW runtime search parameters for an existing collection."""
+        col = self._get_collection(name)
+        col.modify(configuration={"hnsw": {"ef_search": ef_search}})
+        return self._build_collection_info(self._get_collection(name))
 
     def delete_collection(self, name: str) -> None:
         """Delete a collection by name."""
@@ -127,13 +199,18 @@ class ChromaStore:
         embeddings: list[list[float]],
         embedding_model: str,
         extra_metadata: dict[str, MetadataValue] | None = None,
+        embedding_provider: str | None = None,
     ) -> str:
         """Persist document chunks and embeddings in the target collection and return doc_id."""
         if len(chunks) != len(embeddings):
             raise ValueError("Chunk count and embedding count must match.")
 
         collection = self._get_collection(collection_name)
-        self._check_model_compatibility(collection, embedding_model)
+        self._check_model_compatibility(
+            collection,
+            embedding_model=embedding_model,
+            embedding_provider=embedding_provider,
+        )
 
         doc_id = uuid4().hex[:12]
         created_at = datetime.now(timezone.utc).isoformat()
@@ -252,10 +329,15 @@ class ChromaStore:
         embedding_model: str,
         top_k: int = 5,
         doc_id_filter: str | None = None,
+        embedding_provider: str | None = None,
     ) -> list[SearchMatch]:
         """Run vector similarity search in a collection."""
         collection = self._get_collection(collection_name)
-        self._check_model_compatibility(collection, embedding_model)
+        self._check_model_compatibility(
+            collection,
+            embedding_model=embedding_model,
+            embedding_provider=embedding_provider,
+        )
 
         total_count = collection.count()
         if total_count == 0:
@@ -278,6 +360,7 @@ class ChromaStore:
             include=["documents", "metadatas", "distances"],
         )
 
+        space = _extract_index_config(collection).space
         ids = (result.get("ids") or [[]])[0]
         docs = (result.get("documents") or [[]])[0]
         metas = (result.get("metadatas") or [[]])[0]
@@ -286,11 +369,10 @@ class ChromaStore:
         matches: list[SearchMatch] = []
         for match_id, text, meta, distance in zip(ids, docs, metas, distances):
             dist_val = float(distance)
-            score = max(0.0, round(1.0 - dist_val, 4))
             matches.append(
                 SearchMatch(
                     id=match_id,
-                    score=score,
+                    score=_distance_to_score(dist_val, space),
                     distance=round(dist_val, 4),
                     text=text or "",
                     metadata=dict(meta or {}),

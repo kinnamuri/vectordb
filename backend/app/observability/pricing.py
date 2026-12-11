@@ -10,6 +10,8 @@ _EMBEDDING_PRICE_PER_MTOK: dict[tuple[str, str], float] = {
     ("gemini", "text-embedding-004"): 0.0,
     ("google", "gemini-embedding-001"): 0.15,
     ("gemini", "gemini-embedding-001"): 0.15,
+    ("cohere", "embed-english-v3.0"): 0.10,
+    ("cohere", "embed-multilingual-v3.0"): 0.10,
 }
 
 
@@ -111,7 +113,7 @@ def estimate_embedding_cost(
     if norm_provider == "gemini":
         norm_provider = "google"
 
-    if norm_provider in ("fastembed", "fake", "local", "") or approx_tokens <= 0:
+    if norm_provider in ("fastembed", "ollama", "fake", "local", "") or approx_tokens <= 0:
         return CostEstimate(
             provider=norm_provider or "local",
             model=model_id,

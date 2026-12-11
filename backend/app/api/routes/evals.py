@@ -6,6 +6,7 @@ from pydantic_ai.models import Model
 from app.db import ChromaStore
 from app.deps import (
     get_embedder,
+    get_embedder_resolver,
     get_eval_store,
     get_model_resolver,
     get_observability,
@@ -13,7 +14,7 @@ from app.deps import (
     get_telemetry_store,
     get_workflow_store,
 )
-from app.embeddings import EmbeddingProvider
+from app.embeddings import EmbedderResolver, EmbeddingProvider
 from app.evals import (
     EvalDatasetNotFoundError,
     EvalDatasetPayload,
@@ -129,6 +130,7 @@ async def execute_eval_dataset(
     workflow_store: WorkflowStore = Depends(get_workflow_store),
     chroma_store: ChromaStore = Depends(get_store),
     embedder: EmbeddingProvider = Depends(get_embedder),
+    embedder_resolver: EmbedderResolver = Depends(get_embedder_resolver),
     model_resolver: Callable[[str], Model | str] = Depends(get_model_resolver),
     telemetry_store: TelemetryStore = Depends(get_telemetry_store),
     observability: ObservabilityRuntime = Depends(get_observability),
@@ -148,6 +150,7 @@ async def execute_eval_dataset(
             workflow_store=workflow_store,
             chroma_store=chroma_store,
             embedder=embedder,
+            embedder_resolver=embedder_resolver,
             model_resolver=model_resolver,
             telemetry_store=telemetry_store,
             observability=observability,

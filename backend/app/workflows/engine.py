@@ -18,7 +18,12 @@ from pydantic_graph import Graph, GraphBuilder, StepContext
 
 from app.chunking import chunk_text
 from app.db import ChromaStore
-from app.embeddings import EmbeddingProvider
+from app.embeddings import (
+    EmbedderResolver,
+    EmbeddingProvider,
+    resolve_collection_embedder,
+    resolve_embedding_provider,
+)
 from app.models import IngestChunkInput
 from app.observability import (
     ObservabilityRuntime,
@@ -84,6 +89,7 @@ class WorkflowDeps(BaseModel):
     definition: WorkflowDefinition
     store: ChromaStore
     embedder: EmbeddingProvider
+    embedder_resolver: EmbedderResolver = resolve_embedding_provider
     model_resolver: ModelResolver
     emit_event: EventCallback | None = None
     telemetry_store: TelemetryStore | None = None
@@ -229,19 +235,25 @@ async def _run_agent_step(
         def search_collection(query: str, top_k: int = 5) -> list[dict[str, Any]]:
             """Search the VectorVault ChromaDB collection for relevant document chunks."""
             bounded_k = max(1, min(20, int(top_k)))
+            active_embedder = resolve_collection_embedder(
+                target_collection,
+                deps.store,
+                deps.embedder,
+                embedder_resolver=deps.embedder_resolver,
+            )
             approx_tok = estimate_approx_tokens([query])
             emb_cost = estimate_embedding_cost(
-                deps.embedder.provider_name, deps.embedder.model_id, approx_tok
+                active_embedder.provider_name, active_embedder.model_id, approx_tok
             )
             with _tracer.start_as_current_span(
                 "embeddings.embed_query",
                 attributes={
-                    "embedding.provider": deps.embedder.provider_name,
-                    "embedding.model": deps.embedder.model_id,
+                    "embedding.provider": active_embedder.provider_name,
+                    "embedding.model": active_embedder.model_id,
                 },
             ):
                 emb_t0 = time.perf_counter()
-                query_vec = deps.embedder.embed_query(query)
+                query_vec = active_embedder.embed_query(query)
                 emb_ms = round((time.perf_counter() - emb_t0) * 1000.0, 2)
                 _record_step_usage(
                     deps,
@@ -249,8 +261,8 @@ async def _run_agent_step(
                     step_id=step.id,
                     operation="embedding",
                     category="embedding",
-                    provider=deps.embedder.provider_name,
-                    model=deps.embedder.model_id,
+                    provider=active_embedder.provider_name,
+                    model=active_embedder.model_id,
                     input_tokens=approx_tok,
                     output_tokens=0,
                     cost_usd=emb_cost.total_cost_usd,
@@ -265,7 +277,8 @@ async def _run_agent_step(
                 matches = deps.store.query(
                     collection_name=target_collection,
                     query_embedding=query_vec,
-                    embedding_model=deps.embedder.model_id,
+                    embedding_model=active_embedder.model_id,
+                    embedding_provider=active_embedder.provider_name,
                     top_k=bounded_k,
                 )
             return [m.model_dump() for m in matches]
@@ -297,21 +310,27 @@ async def _run_rag_search_step(
         last_output=state.last_output,
     )
     target_collection = step.collection_name or state.collection_name
+    active_embedder = resolve_collection_embedder(
+        target_collection,
+        deps.store,
+        deps.embedder,
+        embedder_resolver=deps.embedder_resolver,
+    )
     approx_tok = estimate_approx_tokens([query])
     emb_cost = estimate_embedding_cost(
-        deps.embedder.provider_name, deps.embedder.model_id, approx_tok
+        active_embedder.provider_name, active_embedder.model_id, approx_tok
     )
 
     with _tracer.start_as_current_span(
         "embeddings.embed_query",
         attributes={
-            "embedding.provider": deps.embedder.provider_name,
-            "embedding.model": deps.embedder.model_id,
+            "embedding.provider": active_embedder.provider_name,
+            "embedding.model": active_embedder.model_id,
             "embedding.approx_tokens": approx_tok,
         },
     ):
         emb_t0 = time.perf_counter()
-        query_vec = deps.embedder.embed_query(query)
+        query_vec = active_embedder.embed_query(query)
         emb_ms = round((time.perf_counter() - emb_t0) * 1000.0, 2)
         _record_step_usage(
             deps,
@@ -319,8 +338,8 @@ async def _run_rag_search_step(
             step_id=step.id,
             operation="embedding",
             category="embedding",
-            provider=deps.embedder.provider_name,
-            model=deps.embedder.model_id,
+            provider=active_embedder.provider_name,
+            model=active_embedder.model_id,
             input_tokens=approx_tok,
             output_tokens=0,
             cost_usd=emb_cost.total_cost_usd,
@@ -335,7 +354,8 @@ async def _run_rag_search_step(
         matches = deps.store.query(
             collection_name=target_collection,
             query_embedding=query_vec,
-            embedding_model=deps.embedder.model_id,
+            embedding_model=active_embedder.model_id,
+            embedding_provider=active_embedder.provider_name,
             top_k=step.top_k,
             doc_id_filter=step.doc_id_filter,
         )
@@ -383,22 +403,28 @@ async def _run_rag_ingest_step(
     )
     chunks = [IngestChunkInput(text=c.text, metadata=c.metadata) for c in previews]
     target_collection = step.collection_name or state.collection_name
+    active_embedder = resolve_collection_embedder(
+        target_collection,
+        deps.store,
+        deps.embedder,
+        embedder_resolver=deps.embedder_resolver,
+    )
     texts = [c.text for c in chunks]
     approx_tok = estimate_approx_tokens(texts)
     emb_cost = estimate_embedding_cost(
-        deps.embedder.provider_name, deps.embedder.model_id, approx_tok
+        active_embedder.provider_name, active_embedder.model_id, approx_tok
     )
 
     with _tracer.start_as_current_span(
         "embeddings.embed_documents",
         attributes={
-            "embedding.provider": deps.embedder.provider_name,
-            "embedding.model": deps.embedder.model_id,
+            "embedding.provider": active_embedder.provider_name,
+            "embedding.model": active_embedder.model_id,
             "embedding.chunk_count": len(texts),
         },
     ):
         emb_t0 = time.perf_counter()
-        embeddings = deps.embedder.embed_documents(texts)
+        embeddings = active_embedder.embed_documents(texts)
         emb_ms = round((time.perf_counter() - emb_t0) * 1000.0, 2)
         _record_step_usage(
             deps,
@@ -406,8 +432,8 @@ async def _run_rag_ingest_step(
             step_id=step.id,
             operation="embedding",
             category="embedding",
-            provider=deps.embedder.provider_name,
-            model=deps.embedder.model_id,
+            provider=active_embedder.provider_name,
+            model=active_embedder.model_id,
             input_tokens=approx_tok,
             output_tokens=0,
             cost_usd=emb_cost.total_cost_usd,
@@ -425,7 +451,8 @@ async def _run_rag_ingest_step(
             source_type="text",
             chunks=chunks,
             embeddings=embeddings,
-            embedding_model=deps.embedder.model_id,
+            embedding_model=active_embedder.model_id,
+            embedding_provider=active_embedder.provider_name,
             extra_metadata=step.extra_metadata,
         )
 
@@ -804,6 +831,7 @@ async def execute_workflow(
     chroma_store: ChromaStore,
     embedder: EmbeddingProvider,
     model_resolver: ModelResolver,
+    embedder_resolver: EmbedderResolver = resolve_embedding_provider,
     emit_event: EventCallback | None = None,
     telemetry_store: TelemetryStore | None = None,
     observability: ObservabilityRuntime | None = None,
@@ -836,6 +864,7 @@ async def execute_workflow(
             definition=definition,
             store=chroma_store,
             embedder=embedder,
+            embedder_resolver=embedder_resolver,
             model_resolver=model_resolver,
             emit_event=emit_event,
             telemetry_store=telemetry_store,

@@ -5,8 +5,13 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from opentelemetry import trace
 
 from app.db import ChromaStore, CollectionNotFoundError, EmbeddingModelMismatchError
-from app.deps import get_embedder, get_store, get_telemetry_store
-from app.embeddings import EmbeddingConfigError, EmbeddingProvider
+from app.deps import get_embedder, get_embedder_resolver, get_store, get_telemetry_store
+from app.embeddings import (
+    EmbedderResolver,
+    EmbeddingConfigError,
+    EmbeddingProvider,
+    resolve_collection_embedder,
+)
 from app.models import SearchRequest, SearchResponse
 from app.observability import (
     TelemetryStore,
@@ -27,24 +32,33 @@ def semantic_search(
     payload: SearchRequest,
     store: ChromaStore = Depends(get_store),
     embedder: EmbeddingProvider = Depends(get_embedder),
+    embedder_resolver: EmbedderResolver = Depends(get_embedder_resolver),
     telemetry_store: TelemetryStore = Depends(get_telemetry_store),
 ) -> SearchResponse:
     started = time.perf_counter()
     approx_tokens = estimate_approx_tokens([payload.query])
-    cost = estimate_embedding_cost(embedder.provider_name, embedder.model_id, approx_tokens)
 
     try:
+        active_embedder = resolve_collection_embedder(
+            collection_name,
+            store,
+            embedder,
+            embedder_resolver=embedder_resolver,
+        )
+        cost = estimate_embedding_cost(
+            active_embedder.provider_name, active_embedder.model_id, approx_tokens
+        )
         with _tracer.start_as_current_span(
             "embeddings.embed_query",
             attributes={
-                "embedding.provider": embedder.provider_name,
-                "embedding.model": embedder.model_id,
+                "embedding.provider": active_embedder.provider_name,
+                "embedding.model": active_embedder.model_id,
                 "embedding.approx_tokens": approx_tokens,
                 "embedding.cost_usd": cost.total_cost_usd,
             },
         ):
             emb_start = time.perf_counter()
-            query_vector = embedder.embed_query(payload.query)
+            query_vector = active_embedder.embed_query(payload.query)
             emb_ms = round((time.perf_counter() - emb_start) * 1000.0, 2)
             trace_id, span_id = get_current_trace_context()
             telemetry_store.record_usage(
@@ -53,8 +67,8 @@ def semantic_search(
                     span_id=span_id,
                     operation="embedding",
                     category="embedding",
-                    provider=embedder.provider_name,
-                    model=embedder.model_id,
+                    provider=active_embedder.provider_name,
+                    model=active_embedder.model_id,
                     collection_name=collection_name,
                     input_tokens=approx_tokens,
                     output_tokens=0,
@@ -76,7 +90,8 @@ def semantic_search(
             matches = store.query(
                 collection_name=collection_name,
                 query_embedding=query_vector,
-                embedding_model=embedder.model_id,
+                embedding_model=active_embedder.model_id,
+                embedding_provider=active_embedder.provider_name,
                 top_k=payload.top_k,
                 doc_id_filter=payload.doc_id_filter,
             )

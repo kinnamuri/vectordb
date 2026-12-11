@@ -1,6 +1,56 @@
 export type ChunkStrategy = "recursive" | "markdown" | "fixed";
 export type SourceType = "text" | "txt" | "md" | "pdf" | "docx";
+export type IndexSpace = "cosine" | "l2" | "ip";
+export type EmbeddingInputType = "document" | "query";
 export type MetadataValue = string | number | boolean;
+
+export interface HnswIndexConfig {
+  space: IndexSpace;
+  ef_construction: number;
+  max_neighbors: number;
+  ef_search: number;
+}
+
+export interface CreateCollectionPayload {
+  name: string;
+  embedding_provider?: string;
+  embedding_model?: string;
+  index_config?: Partial<HnswIndexConfig>;
+}
+
+export interface EmbeddingModelOption {
+  model: string;
+  dimensions: number | null;
+  description: string;
+}
+
+export interface EmbeddingProviderInfo {
+  provider: string;
+  label: string;
+  configured: boolean;
+  default_model: string;
+  notes: string;
+  suggested_models: EmbeddingModelOption[];
+}
+
+export interface EmbeddingRequest {
+  input: string | string[];
+  input_type?: EmbeddingInputType;
+  provider?: string;
+  model?: string;
+  normalize?: boolean;
+}
+
+export interface EmbeddingResponse {
+  provider: string;
+  model: string;
+  input_type: EmbeddingInputType;
+  dimensions: number;
+  count: number;
+  embeddings: number[][];
+  approx_tokens: number;
+  latency_ms: number;
+}
 
 export interface HealthInfo {
   status: string;
@@ -14,7 +64,9 @@ export interface CollectionInfo {
   name: string;
   chunk_count: number;
   document_count: number;
+  embedding_provider: string | null;
   embedding_model: string | null;
+  index_config: HnswIndexConfig;
 }
 
 export interface ParsedDocument {

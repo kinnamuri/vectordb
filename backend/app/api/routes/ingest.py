@@ -7,8 +7,13 @@ from opentelemetry import trace
 from app.chunking import ChunkingError, chunk_text
 from app.config import settings
 from app.db import ChromaStore, CollectionNotFoundError, EmbeddingModelMismatchError
-from app.deps import get_embedder, get_store, get_telemetry_store
-from app.embeddings import EmbeddingConfigError, EmbeddingProvider
+from app.deps import get_embedder, get_embedder_resolver, get_store, get_telemetry_store
+from app.embeddings import (
+    EmbedderResolver,
+    EmbeddingConfigError,
+    EmbeddingProvider,
+    resolve_collection_embedder,
+)
 from app.models import (
     BatchFilePreviewItem,
     BatchIngestRequest,
@@ -76,25 +81,38 @@ def _ingest_single_document(
     extra_metadata: dict[str, MetadataValue],
     store: ChromaStore,
     embedder: EmbeddingProvider,
+    embedder_resolver: EmbedderResolver | None = None,
     telemetry_store: TelemetryStore | None = None,
 ) -> IngestResponse:
     started = time.perf_counter()
+    active_embedder = (
+        resolve_collection_embedder(
+            collection_name,
+            store,
+            embedder,
+            embedder_resolver=embedder_resolver,
+        )
+        if embedder_resolver is not None
+        else resolve_collection_embedder(collection_name, store, embedder)
+    )
     texts = [chunk.text for chunk in chunks]
     approx_tokens = estimate_approx_tokens(texts)
-    cost = estimate_embedding_cost(embedder.provider_name, embedder.model_id, approx_tokens)
+    cost = estimate_embedding_cost(
+        active_embedder.provider_name, active_embedder.model_id, approx_tokens
+    )
 
     with _tracer.start_as_current_span(
         "embeddings.embed_documents",
         attributes={
-            "embedding.provider": embedder.provider_name,
-            "embedding.model": embedder.model_id,
+            "embedding.provider": active_embedder.provider_name,
+            "embedding.model": active_embedder.model_id,
             "embedding.chunk_count": len(texts),
             "embedding.approx_tokens": approx_tokens,
             "embedding.cost_usd": cost.total_cost_usd,
         },
     ):
         emb_start = time.perf_counter()
-        embeddings = embedder.embed_documents(texts)
+        embeddings = active_embedder.embed_documents(texts)
         emb_ms = round((time.perf_counter() - emb_start) * 1000.0, 2)
         if telemetry_store is not None:
             trace_id, span_id = get_current_trace_context()
@@ -104,8 +122,8 @@ def _ingest_single_document(
                     span_id=span_id,
                     operation="embedding",
                     category="embedding",
-                    provider=embedder.provider_name,
-                    model=embedder.model_id,
+                    provider=active_embedder.provider_name,
+                    model=active_embedder.model_id,
                     collection_name=collection_name,
                     input_tokens=approx_tokens,
                     output_tokens=0,
@@ -131,7 +149,8 @@ def _ingest_single_document(
             source_type=source_type,
             chunks=chunks,
             embeddings=embeddings,
-            embedding_model=embedder.model_id,
+            embedding_model=active_embedder.model_id,
+            embedding_provider=active_embedder.provider_name,
             extra_metadata=extra_metadata,
         )
 
@@ -146,7 +165,7 @@ def _ingest_single_document(
             "doc_id": doc_id,
             "collection_name": collection_name,
             "chunk_count": len(chunks),
-            "embedding_model": embedder.model_id,
+            "embedding_model": active_embedder.model_id,
             "duration_ms": elapsed_ms,
             "cost_usd": cost.total_cost_usd,
         },
@@ -156,7 +175,7 @@ def _ingest_single_document(
         collection_name=collection_name,
         title=title,
         chunk_count=len(chunks),
-        embedding_model=embedder.model_id,
+        embedding_model=active_embedder.model_id,
         duration_ms=elapsed_ms,
     )
 
@@ -286,6 +305,7 @@ def ingest_chunks(
     payload: IngestRequest,
     store: ChromaStore = Depends(get_store),
     embedder: EmbeddingProvider = Depends(get_embedder),
+    embedder_resolver: EmbedderResolver = Depends(get_embedder_resolver),
     telemetry_store: TelemetryStore = Depends(get_telemetry_store),
 ) -> IngestResponse:
     """Embed prepared document chunks and store them in ChromaDB."""
@@ -298,6 +318,7 @@ def ingest_chunks(
             extra_metadata=payload.extra_metadata,
             store=store,
             embedder=embedder,
+            embedder_resolver=embedder_resolver,
             telemetry_store=telemetry_store,
         )
     except CollectionNotFoundError as exc:
@@ -319,6 +340,7 @@ def ingest_batch(
     payload: BatchIngestRequest,
     store: ChromaStore = Depends(get_store),
     embedder: EmbeddingProvider = Depends(get_embedder),
+    embedder_resolver: EmbedderResolver = Depends(get_embedder_resolver),
     telemetry_store: TelemetryStore = Depends(get_telemetry_store),
 ) -> BatchIngestResponse:
     """Embed and store multiple prepared documents into a ChromaDB collection."""
@@ -336,6 +358,7 @@ def ingest_batch(
                 extra_metadata=merged_meta,
                 store=store,
                 embedder=embedder,
+                embedder_resolver=embedder_resolver,
                 telemetry_store=telemetry_store,
             )
             results.append(res)
@@ -349,11 +372,12 @@ def ingest_batch(
         ) from exc
 
     total_ms = int((time.perf_counter() - started) * 1000)
+    resolved_model = results[0].embedding_model if results else embedder.model_id
     return BatchIngestResponse(
         collection_name=payload.collection_name,
         results=results,
         total_documents=len(results),
         total_chunks=sum(item.chunk_count for item in results),
-        embedding_model=embedder.model_id,
+        embedding_model=resolved_model,
         duration_ms=total_ms,
     )

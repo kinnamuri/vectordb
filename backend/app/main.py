@@ -10,6 +10,7 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 from app.api.routes import (
     collections,
     documents,
+    embeddings,
     evals,
     health,
     ingest,
@@ -165,6 +166,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router, prefix="/api")
     app.include_router(collections.router, prefix="/api")
+    app.include_router(embeddings.router, prefix="/api")
     app.include_router(ingest.router, prefix="/api")
     app.include_router(documents.router, prefix="/api")
     app.include_router(search.router, prefix="/api")

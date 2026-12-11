@@ -6,7 +6,12 @@ import { IngestView } from "./components/IngestView";
 import { MonitorView } from "./components/MonitorView";
 import { SearchView } from "./components/SearchView";
 import { WorkflowsView } from "./components/WorkflowsView";
-import type { CollectionInfo, DocumentSummary, HealthInfo } from "./types";
+import type {
+  CollectionInfo,
+  CreateCollectionPayload,
+  DocumentSummary,
+  HealthInfo,
+} from "./types";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("ingest");
@@ -66,8 +71,8 @@ export function App() {
     }
   }
 
-  async function handleCreateCollection(name: string) {
-    const created = await api.createCollection(name);
+  async function handleCreateCollection(payload: CreateCollectionPayload) {
+    const created = await api.createCollection(payload);
     await refreshWorkspace(created.name);
   }
 

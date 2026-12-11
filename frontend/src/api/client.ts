@@ -3,8 +3,12 @@ import type {
   BatchParsePreviewResponse,
   ChunkStrategy,
   CollectionInfo,
+  CreateCollectionPayload,
   DocumentDetail,
   DocumentSummary,
+  EmbeddingProviderInfo,
+  EmbeddingRequest,
+  EmbeddingResponse,
   EvalDatasetPayload,
   EvalDatasetRecord,
   EvalDatasetSummary,
@@ -67,17 +71,44 @@ export const api = {
     return requestJson<CollectionInfo[]>("/api/collections");
   },
 
-  createCollection(name: string): Promise<CollectionInfo> {
+  getCollection(name: string): Promise<CollectionInfo> {
+    return requestJson<CollectionInfo>(`/api/collections/${encodeURIComponent(name)}`);
+  },
+
+  createCollection(payload: CreateCollectionPayload): Promise<CollectionInfo> {
     return requestJson<CollectionInfo>("/api/collections", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(payload),
     });
+  },
+
+  updateCollectionIndex(name: string, efSearch: number): Promise<CollectionInfo> {
+    return requestJson<CollectionInfo>(
+      `/api/collections/${encodeURIComponent(name)}/index`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ef_search: efSearch }),
+      }
+    );
   },
 
   deleteCollection(name: string): Promise<{ deleted: string }> {
     return requestJson<{ deleted: string }>(`/api/collections/${encodeURIComponent(name)}`, {
       method: "DELETE",
+    });
+  },
+
+  getEmbeddingProviders(): Promise<EmbeddingProviderInfo[]> {
+    return requestJson<EmbeddingProviderInfo[]>("/api/embeddings/providers");
+  },
+
+  generateEmbeddings(payload: EmbeddingRequest): Promise<EmbeddingResponse> {
+    return requestJson<EmbeddingResponse>("/api/embeddings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
     });
   },
 

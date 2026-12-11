@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -15,15 +16,20 @@ class AppSettings(BaseSettings):
     )
 
     chroma_path: str = "./data/chroma"
+    vector_backend: str = "chroma"
+    default_index_space: Literal["cosine", "l2", "ip"] = "cosine"
     workflows_db_path: str = "./data/workflows.sqlite3"
     observability_db_path: str = "./data/observability.sqlite3"
     default_collection: str = "documents"
     embedding_provider: str = "fastembed"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
+    ollama_base_url: str = "http://127.0.0.1:11434"
     openai_api_key: str = ""
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
     google_api_key: str = ""
+    cohere_api_key: str = ""
+    huggingface_api_key: str = ""
     default_llm_model: str = "openai:gpt-4o-mini"
     max_upload_mb: int = 20
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]

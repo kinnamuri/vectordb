@@ -1,5 +1,5 @@
 import { Eye, Layers, Loader2, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { CollectionInfo, DocumentDetail, DocumentSummary } from "../types";
 
@@ -36,9 +36,31 @@ export function DocumentsView({
   const [inspectLoading, setInspectLoading] = useState(false);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
   const [deletingCol, setDeletingCol] = useState(false);
+  const [savingIndex, setSavingIndex] = useState(false);
+  const [efSearchInput, setEfSearchInput] = useState<number>(100);
   const [error, setError] = useState<string | null>(null);
 
   const currentCol = collections.find((c) => c.name === activeCollection);
+
+  useEffect(() => {
+    if (currentCol?.index_config) {
+      setEfSearchInput(currentCol.index_config.ef_search);
+    }
+  }, [currentCol?.name, currentCol?.index_config?.ef_search]);
+
+  async function handleSaveEfSearch() {
+    if (!currentCol) return;
+    setSavingIndex(true);
+    setError(null);
+    try {
+      await api.updateCollectionIndex(activeCollection, efSearchInput);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update index configuration.");
+    } finally {
+      setSavingIndex(false);
+    }
+  }
 
   async function handleInspect(docId: string) {
     setInspectLoading(true);
@@ -142,9 +164,49 @@ export function DocumentsView({
             Total Chunks: <strong>{currentCol?.chunk_count ?? 0}</strong>
           </span>
           <span className="stat-item">
-            Embedding Model:{" "}
-            <strong className="mono">{currentCol?.embedding_model ?? "default"}</strong>
+            Embedder:{" "}
+            <strong className="mono">
+              {currentCol?.embedding_provider ? `${currentCol.embedding_provider}:` : ""}
+              {currentCol?.embedding_model ?? "default"}
+            </strong>
           </span>
+          {currentCol?.index_config && (
+            <>
+              <span className="stat-item">
+                Index Space: <strong className="mono">{currentCol.index_config.space}</strong>
+              </span>
+              <span className="stat-item">
+                HNSW:{" "}
+                <strong className="mono">
+                  M={currentCol.index_config.max_neighbors}, ef_c=
+                  {currentCol.index_config.ef_construction}
+                </strong>
+              </span>
+              <span className="stat-item" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <label htmlFor="doc-ef-search">ef_search:</label>
+                <input
+                  id="doc-ef-search"
+                  type="number"
+                  min={10}
+                  max={2048}
+                  className="text-input tabular"
+                  style={{ width: 76, padding: "2px 6px", fontSize: 12 }}
+                  value={efSearchInput}
+                  onChange={(e) => setEfSearchInput(Number(e.target.value) || 100)}
+                />
+                {efSearchInput !== currentCol.index_config.ef_search && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleSaveEfSearch}
+                    disabled={savingIndex}
+                  >
+                    {savingIndex ? "Saving..." : "Apply"}
+                  </button>
+                )}
+              </span>
+            </>
+          )}
         </div>
 
         {loading ? (
